@@ -4,6 +4,7 @@ import type {
   HarnessAdapter,
   HarnessContextUsage,
   HarnessDeliverLanded,
+  HarnessDeliverWhen,
   HarnessInputImage,
   HarnessSessionHandle,
   HarnessTurnEnd,
@@ -65,6 +66,7 @@ export interface AskInput {
   readonly notifyParentThreadId?: string;
   readonly prompt: string;
   readonly deliveryPrompt?: string;
+  readonly deliverWhen?: HarnessDeliverWhen;
   readonly harness?: string;
   readonly model?: string | null;
   readonly async?: boolean;
@@ -768,7 +770,7 @@ export class ThreadManager {
     text: string,
     inputId: string,
     waiter: TurnWaiter | null,
-    { images, notifyParentThreadId, onDelivered }: AskInput,
+    { images, deliverWhen, notifyParentThreadId, onDelivered }: AskInput,
   ): Promise<void> {
     const run = session.deliverChain.then(async () => {
       // Pre-arm waiter before awaiting deliver() so fast or microtask turn completions never miss it.
@@ -782,7 +784,7 @@ export class ThreadManager {
 
       let landed: HarnessDeliverLanded;
       try {
-        landed = await session.handle.deliver(deliveredText, inputId, images);
+        landed = await session.handle.deliver(deliveredText, inputId, images, deliverWhen);
       } catch (error) {
         if (preArmed) {
           if (waiter) {

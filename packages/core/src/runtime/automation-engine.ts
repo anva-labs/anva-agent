@@ -540,6 +540,7 @@ export class AutomationEngine {
         prompt,
         ...(deliveryPrompt ? { deliveryPrompt } : {}),
         source: "automation",
+        deliverWhen: "after_turn",
       });
 
       const endMs = Date.now();
