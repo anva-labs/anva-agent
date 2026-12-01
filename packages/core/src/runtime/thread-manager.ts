@@ -12,9 +12,11 @@ import { readMemory, readPersona } from "../home/agent-home.ts";
 import { loadAgentEnv } from "../home/env.ts";
 import type { AnvaPaths } from "../paths.ts";
 import {
+  type BackgroundDeliveryNote,
   buildSystemPromptSnapshot,
   type ChildCompletionNoticeSummary,
   formatChildNotificationsPrompt,
+  formatRecentBackgroundDeliveries,
   wrapInlineSystemContext,
 } from "../prompts.ts";
 import type { AnvaStore, ThreadRecord, ThreadSource, ThreadStatus } from "../store/db.ts";
@@ -142,6 +144,8 @@ const EVICT_INTERVAL_MS = 60_000;
 const RECENT_TOOLS_CAP = 20;
 const PREVIEW_CHAR_CAP = 2000;
 const LIVE_TAIL_CHARS = 400;
+const MAX_BACKGROUND_NOTES = 5;
+const MAX_BACKGROUND_EXCERPT_CHARS = 300;
 
 function clipText(
   text: string,
@@ -182,6 +186,7 @@ export class ThreadManager {
   private readonly active = new Map<string, ActiveThread>();
   private readonly opening = new Map<string, Promise<ActiveThread>>();
   private readonly pendingParentNotices = new Map<string, ChildCompletionNotice[]>();
+  private readonly backgroundNotes = new Map<string, BackgroundDeliveryNote[]>();
   private readonly flushingParents = new Set<string>();
   private readonly threadWaitListeners = new Map<string, Set<ThreadWaitListener>>();
   private readonly evictTimer: ReturnType<typeof setInterval>;
@@ -582,9 +587,24 @@ export class ThreadManager {
     });
   }
 
+  noteBackgroundDelivery(threadId: string, note: BackgroundDeliveryNote): void {
+    const compact = note.excerpt.trim().replace(/\s+/g, " ");
+    const excerpt =
+      compact.length <= MAX_BACKGROUND_EXCERPT_CHARS
+        ? compact
+        : `${compact.slice(0, MAX_BACKGROUND_EXCERPT_CHARS - 3).trimEnd()}...`;
+    const list = this.backgroundNotes.get(threadId) ?? [];
+    list.push({ ...note, excerpt });
+    if (list.length > MAX_BACKGROUND_NOTES) {
+      list.splice(0, list.length - MAX_BACKGROUND_NOTES);
+    }
+    this.backgroundNotes.set(threadId, list);
+  }
+
   async shutdown(): Promise<void> {
     clearInterval(this.evictTimer);
     this.pendingParentNotices.clear();
+    this.backgroundNotes.clear();
     const daemonErr = new AnvaError("daemon_stopped", "Anva daemon is shutting down.", 503);
     for (const listeners of this.threadWaitListeners.values()) {
       for (const listener of Array.from(listeners)) {
@@ -769,7 +789,7 @@ export class ThreadManager {
     text: string,
     inputId: string,
     waiter: TurnWaiter | null,
-    { images, notifyParentThreadId, onDelivered }: AskInput,
+    { images, notifyParentThreadId, onDelivered, source }: AskInput,
   ): Promise<void> {
     const run = session.deliverChain.then(async () => {
       // Pre-arm waiter before awaiting deliver() so fast or microtask turn completions never miss it.
@@ -779,7 +799,17 @@ export class ThreadManager {
       }
 
       const inlineSystem = session.pendingSystemPrompt;
-      const deliveredText = inlineSystem ? wrapInlineSystemContext(inlineSystem, text) : text;
+      let wireText = text;
+      if (preArmed && !session.handle.isRunning() && source === "channel") {
+        const notes = this.backgroundNotes.get(session.threadId);
+        if (notes?.length) {
+          this.backgroundNotes.delete(session.threadId);
+          wireText = formatRecentBackgroundDeliveries(notes, wireText);
+        }
+      }
+      const deliveredText = inlineSystem
+        ? wrapInlineSystemContext(inlineSystem, wireText)
+        : wireText;
 
       let landed: HarnessDeliverLanded;
       try {

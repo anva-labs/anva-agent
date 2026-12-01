@@ -73,29 +73,27 @@ function createTestApp(options: {
     },
   };
 
-  const fakeChannelBridge: ChannelBridge = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-    listConnections: () => [],
-    connect: () => Promise.reject(new Error("unused")),
-    disconnect: () => Promise.resolve(),
-    send: (input) => {
-      options.sent?.push(input);
-      return Promise.resolve({
-        connectionId: "ch_1",
-        externalChatId: "42",
-        externalThreadId: "",
-        messageIds: ["m1"],
-      });
-    },
-  };
-
   const app = createAnvaApp({
     home,
     port: 0,
     automationPollMs: options.pollMs ?? 60_000,
     harness,
-    channels: () => fakeChannelBridge,
+    channels: ({ store }): ChannelBridge => ({
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      listConnections: () => [],
+      connect: () => Promise.reject(new Error("unused")),
+      disconnect: () => Promise.resolve(),
+      send: (input) => {
+        options.sent?.push(input);
+        return Promise.resolve({
+          connectionId: store.listChannelConnections(input.agentSlug)[0]?.id ?? "ch_1",
+          externalChatId: "42",
+          externalThreadId: "",
+          messageIds: ["m1"],
+        });
+      },
+    }),
   });
 
   return { app, home };
@@ -239,6 +237,60 @@ describe("Phase 3 Script-first Automation", () => {
     expect(pureRes.run.threadId).toBeNull();
     expect(sent).toHaveLength(1);
     expect(sent[0]?.text).toBe("disk ok");
+  });
+
+  it("prepends compact background delivery summaries on the next channel turn of the bound thread", async () => {
+    const sent: ChannelSendInput[] = [];
+    const llmCalls: Array<{ readonly prompt: string }> = [];
+    const { app, home } = createTestApp({ sent, llmCalls, pollMs: 60_000 });
+    await app.start();
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    await api(app, "POST", "/v1/agents", { slug: "ops", name: "Ops", harness: "mock" });
+    const bound = app.store.createThread({
+      agentSlug: "ops",
+      title: "Bound chat",
+      source: "channel",
+      harness: "mock",
+    });
+    const conn = app.store.createChannelConnection({
+      platform: "telegram",
+      agentSlug: "ops",
+      envKey: "TELEGRAM_BOT_TOKEN",
+    });
+    app.store.upsertChannelRoute({
+      connectionId: conn.id,
+      externalChatId: "42",
+      externalThreadId: "",
+      threadId: bound.id,
+    });
+
+    const job = app.automations.create({
+      agentSlug: "ops",
+      name: "Alert worker",
+      enabled: false,
+      triggerType: "cron",
+      prompt: "check cpu",
+      deliverTarget: "42",
+    });
+    const run = await app.automations.test(job.id);
+    expect(run.status).toBe("succeeded");
+    expect(sent).toHaveLength(1);
+
+    await app.threads.ask({ threadId: bound.id, prompt: "what happened?", source: "channel" });
+    const firstChannelWire = llmCalls.at(-1)!.prompt;
+    expect(firstChannelWire).toContain("<recent_background_deliveries>");
+    expect(firstChannelWire).toContain(`automation=${job.id}`);
+    expect(firstChannelWire).toContain(`run=${run.id}`);
+    expect(firstChannelWire).toContain(`thread=${run.threadId}`);
+    expect(firstChannelWire).toContain("what happened?");
+
+    // Summaries are consumed once and not repeated on the following turn.
+    await app.threads.ask({ threadId: bound.id, prompt: "next question", source: "channel" });
+    expect(llmCalls.at(-1)!.prompt).toBe("next question");
   });
 
   it("enforces skip concurrency on active runs and auto-disables once triggers", async () => {

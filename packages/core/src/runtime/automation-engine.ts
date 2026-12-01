@@ -469,7 +469,7 @@ export class AutomationEngine {
             endedAt: endMs,
           });
           this.store.markAutomationCursor(automation.id, endMs);
-          await this.deliverOutput(automation, execRes.stdout);
+          await this.deliverOutput(automation, run.id, null, execRes.stdout);
           return;
         }
 
@@ -529,7 +529,7 @@ export class AutomationEngine {
       this.store.markAutomationCursor(automation.id, endMs);
 
       if (!askRes.async) {
-        await this.deliverOutput(automation, askRes.reply);
+        await this.deliverOutput(automation, run.id, askRes.threadId, askRes.reply);
       }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -541,7 +541,12 @@ export class AutomationEngine {
     }
   }
 
-  private async deliverOutput(automation: AutomationRecord, rawText: string): Promise<void> {
+  private async deliverOutput(
+    automation: AutomationRecord,
+    runId: string,
+    workerThreadId: string | null,
+    rawText: string,
+  ): Promise<void> {
     if (!automation.deliverTarget) {
       return;
     }
@@ -553,10 +558,27 @@ export class AutomationEngine {
     if (!channels) {
       return;
     }
-    await channels.send({
+    const sent = await channels.send({
       agentSlug: automation.agentSlug,
       target: automation.deliverTarget,
       text: trimmed,
+    });
+    if (sent.messageIds.length === 0) {
+      return;
+    }
+    const route = this.store.getChannelRoute(
+      sent.connectionId,
+      sent.externalChatId,
+      sent.externalThreadId,
+    );
+    if (!route || route.threadId === workerThreadId) {
+      return;
+    }
+    this.threads.noteBackgroundDelivery(route.threadId, {
+      automationId: automation.id,
+      runId,
+      workerThreadId,
+      excerpt: trimmed,
     });
   }
 }
