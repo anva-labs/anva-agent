@@ -5,7 +5,12 @@ import type {
   LiveReplyHandle,
   OutboundTarget,
 } from "../types.ts";
-import { TelegramApi, TelegramApiError, type TelegramMessage } from "./api.ts";
+import {
+  TelegramApi,
+  TelegramApiError,
+  type TelegramMessage,
+  type TelegramMessageOrigin,
+} from "./api.ts";
 
 export type InboundAuthDecision = "allow" | "paired" | "deny";
 
@@ -43,6 +48,85 @@ function formatToolTrace(tools: readonly string[]): string {
 function sanitizeFileName(raw: string): string {
   const safe = raw.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+/, "");
   return safe || "file.bin";
+}
+
+function senderName(sender?: {
+  readonly username?: string;
+  readonly first_name?: string;
+  readonly title?: string;
+}): string | undefined {
+  return sender?.username ? `@${sender.username}` : (sender?.title ?? sender?.first_name);
+}
+
+function originName(origin?: TelegramMessageOrigin): string | undefined {
+  if (!origin) return undefined;
+  switch (origin.type) {
+    case "user":
+      return senderName(origin.sender_user);
+    case "hidden_user":
+      return origin.sender_user_name;
+    case "chat":
+      return senderName(origin.sender_chat);
+    case "channel":
+      return senderName(origin.chat);
+  }
+}
+
+function isForumTopicService(msg: TelegramMessage): boolean {
+  return Boolean(
+    msg.forum_topic_created ??
+    msg.forum_topic_edited ??
+    msg.forum_topic_closed ??
+    msg.forum_topic_reopened ??
+    msg.general_forum_topic_hidden ??
+    msg.general_forum_topic_unhidden,
+  );
+}
+
+function describeReplyMedia(
+  target: NonNullable<TelegramMessage["external_reply"]> | TelegramMessage,
+): string[] {
+  const media: string[] = [];
+  if (target.photo?.length) media.push("photo");
+  for (const kind of [
+    "animation",
+    "document",
+    "audio",
+    "voice",
+    "video",
+    "sticker",
+    "video_note",
+  ] as const) {
+    const item = target[kind];
+    if (!item || (kind === "document" && target.animation)) continue;
+    media.push(item.file_name ? `${kind} (${item.file_name})` : kind);
+  }
+  return media;
+}
+
+function extractReply(msg: TelegramMessage): InboundMessage["reply"] {
+  const isTopicAnchor = Boolean(msg.reply_to_message && isForumTopicService(msg.reply_to_message));
+  const original = isTopicAnchor ? undefined : msg.reply_to_message;
+  const external = msg.external_reply;
+  if (isTopicAnchor && !external) {
+    return undefined;
+  }
+  const quote = msg.quote?.text.trim() || undefined;
+  const target = original ?? external;
+  if (!target) {
+    return quote ? { quote } : undefined;
+  }
+  const text = (original?.text ?? original?.caption)?.trim() || undefined;
+  const media = describeReplyMedia(target);
+  return {
+    ...(quote ? { quote } : {}),
+    kind: original ? "reply" : "external reply",
+    source: original
+      ? originName(original.forward_origin) || senderName(original.sender_chat ?? original.from)
+      : originName(external?.origin) || senderName(external?.chat),
+    ...(text ? { text } : {}),
+    ...(media.length > 0 ? { media } : {}),
+  };
 }
 
 function extractRawAttachments(msg: TelegramMessage): InboundAttachment[] {
@@ -484,21 +568,20 @@ export class TelegramChannel {
       }),
     );
 
-    const text = (msg.text ?? msg.caption ?? "").trim();
-    if (!text && downloaded.length === 0) {
+    if (!rawText && downloaded.length === 0) {
       return;
     }
 
-    const senderName = msg.from?.username ? `@${msg.from.username}` : msg.from?.first_name;
     const inbound: InboundMessage = {
       connectionId: this.connectionId,
       platform: "telegram",
       externalChatId: String(msg.chat.id),
       externalThreadId: msg.message_thread_id !== undefined ? String(msg.message_thread_id) : "",
       senderId,
-      senderName,
+      senderName: senderName(msg.from),
       messageId: String(msg.message_id),
-      text,
+      text: rawText,
+      reply: extractReply(msg),
       attachments: downloaded,
       receivedAt: msg.date * 1000,
     };
