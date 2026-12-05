@@ -332,7 +332,15 @@ export class AutomationEngine {
     });
     this.inFlightRuns.add(execPromise);
     await execPromise;
-    return this.store.getAutomationRun(run.id)!;
+    const completedRun = this.store.getAutomationRun(run.id);
+    if (!completedRun) {
+      throw new AnvaError(
+        "automation_run_not_found",
+        `Automation run "${run.id}" was deleted during execution.`,
+        404,
+      );
+    }
+    return completedRun;
   }
 
   async tick(): Promise<void> {
@@ -399,6 +407,20 @@ export class AutomationEngine {
     }
   }
 
+  private recordRunUpdate(
+    id: string,
+    patch: Parameters<AnvaStore["updateAutomationRun"]>[1],
+  ): void {
+    try {
+      this.store.updateAutomationRun(id, patch);
+    } catch (error) {
+      // Deleting an automation removes its run history, but does not cancel execution.
+      if (!(error instanceof AnvaError && error.code === "automation_run_not_found")) {
+        throw error;
+      }
+    }
+  }
+
   private async executeRun(automation: AutomationRecord, run: AutomationRunRecord): Promise<void> {
     let preflightContext: unknown;
     let hasPreflightContext = false;
@@ -436,7 +458,7 @@ export class AutomationEngine {
         }
 
         if (execRes.timedOut) {
-          this.store.updateAutomationRun(run.id, {
+          this.recordRunUpdate(run.id, {
             status: "timed_out",
             scriptExitCode: execRes.exitCode,
             scriptStdout: execRes.stdout,
@@ -448,7 +470,7 @@ export class AutomationEngine {
         }
 
         if (execRes.exitCode !== 0) {
-          this.store.updateAutomationRun(run.id, {
+          this.recordRunUpdate(run.id, {
             status: "failed",
             scriptExitCode: execRes.exitCode,
             scriptStdout: execRes.stdout,
@@ -461,7 +483,7 @@ export class AutomationEngine {
 
         if (automation.prompt === null) {
           const endMs = Date.now();
-          this.store.updateAutomationRun(run.id, {
+          this.recordRunUpdate(run.id, {
             status: "succeeded",
             scriptExitCode: execRes.exitCode,
             scriptStdout: execRes.stdout,
@@ -476,7 +498,7 @@ export class AutomationEngine {
         const outcome = parsePreflightJson(execRes.stdout);
         if (!outcome.runAgent) {
           const endMs = Date.now();
-          this.store.updateAutomationRun(run.id, {
+          this.recordRunUpdate(run.id, {
             status: "skipped",
             scriptExitCode: execRes.exitCode,
             scriptStdout: execRes.stdout,
@@ -487,7 +509,7 @@ export class AutomationEngine {
           return;
         }
 
-        this.store.updateAutomationRun(run.id, {
+        this.recordRunUpdate(run.id, {
           status: "running_agent",
           scriptExitCode: execRes.exitCode,
           scriptStdout: execRes.stdout,
@@ -521,7 +543,7 @@ export class AutomationEngine {
       });
 
       const endMs = Date.now();
-      this.store.updateAutomationRun(run.id, {
+      this.recordRunUpdate(run.id, {
         status: "succeeded",
         threadId: askRes.threadId,
         endedAt: endMs,
@@ -533,7 +555,7 @@ export class AutomationEngine {
       }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      this.store.updateAutomationRun(run.id, {
+      this.recordRunUpdate(run.id, {
         status: "failed",
         error: detail,
         endedAt: Date.now(),

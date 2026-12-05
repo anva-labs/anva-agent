@@ -24,6 +24,8 @@ function createTestApp(options: {
   readonly sent?: ChannelSendInput[];
   readonly llmCalls?: Array<{ readonly prompt: string }>;
   readonly replyMode?: "normal" | "no_reply" | "slow";
+  readonly beforeReply?: () => Promise<void>;
+  readonly onSend?: (input: ChannelSendInput) => Promise<void>;
 }): { readonly app: AnvaApp; readonly home: string } {
   const home = options.home ?? mkdtempSync(join(tmpdir(), "anva-auto-test-"));
   let seq = 0;
@@ -56,11 +58,18 @@ function createTestApp(options: {
             }, 120);
             return Promise.resolve("prompted");
           }
-          queueMicrotask(() => {
-            const reply = options.replyMode === "no_reply" ? "NO_REPLY" : `agent-saw:${text}`;
-            callbacks.onTextDelta(reply);
+          const reply = () => {
+            const textReply = options.replyMode === "no_reply" ? "NO_REPLY" : `agent-saw:${text}`;
+            callbacks.onTextDelta(textReply);
             callbacks.onTurnEnded({ kind: "completed" });
-          });
+          };
+          if (options.beforeReply) {
+            return options.beforeReply().then<"prompted">(() => {
+              reply();
+              return "prompted";
+            });
+          }
+          queueMicrotask(reply);
           return Promise.resolve("prompted");
         },
         abort: () => Promise.resolve(),
@@ -79,14 +88,15 @@ function createTestApp(options: {
     listConnections: () => [],
     connect: () => Promise.reject(new Error("unused")),
     disconnect: () => Promise.resolve(),
-    send: (input) => {
+    send: async (input) => {
       options.sent?.push(input);
-      return Promise.resolve({
+      await options.onSend?.(input);
+      return {
         connectionId: "ch_1",
         externalChatId: "42",
         externalThreadId: "",
         messageIds: ["m1"],
-      });
+      };
     },
   };
 
@@ -127,6 +137,31 @@ afterEach(async () => {
     }
   }
 });
+
+async function createPausedRunApp(onSend?: (input: ChannelSendInput) => Promise<void>) {
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const sent: ChannelSendInput[] = [];
+  const { app, home } = createTestApp({
+    sent,
+    onSend,
+    beforeReply: () => {
+      started.resolve();
+      return resume.promise;
+    },
+  });
+  await app.start();
+  cleanups.push(async () => {
+    resume.resolve();
+    try {
+      await app.stop();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+  await api(app, "POST", "/v1/agents", { slug: "ops", name: "Ops", harness: "mock" });
+  return { app, sent, started: started.promise, resume: resume.resolve };
+}
 
 describe("Phase 3 Script-first Automation", () => {
   it("supports preflight 0-token skip, context wakeup + ANVA_LAST_RUN_AT, and channel delivery", async () => {
@@ -292,6 +327,100 @@ describe("Phase 3 Script-first Automation", () => {
     const runs = app.store.listAutomationRuns(overlap.automation.id);
     expect(runs.some((r) => r.status === "skipped")).toBe(true);
     expect(runs.some((r) => r.status === "succeeded")).toBe(true);
+  });
+
+  it.each([
+    { delivery: "succeeds", rejectDelivery: false },
+    { delivery: "rejects", rejectDelivery: true },
+  ])(
+    "keeps scheduling after in-flight deletion when delivery $delivery",
+    async ({ rejectDelivery }) => {
+      const { app, sent, started, resume } = await createPausedRunApp(async (input) => {
+        if (rejectDelivery && input.target === "42") {
+          throw new Error("Channel delivery failed");
+        }
+      });
+      const schedule = {
+        agent: "ops",
+        triggerType: "once",
+        runAt: Date.now() - 1000,
+      };
+      const { automation } = await api<{ readonly automation: AutomationRecord }>(
+        app,
+        "POST",
+        "/v1/automations",
+        { ...schedule, name: "Deleted Run", prompt: "finish after deletion", deliverTarget: "42" },
+      );
+      await app.automations.tick();
+      await started;
+      await api(app, "DELETE", `/v1/automations/${automation.id}`);
+      resume();
+
+      const { automation: later } = await api<{ readonly automation: AutomationRecord }>(
+        app,
+        "POST",
+        "/v1/automations",
+        { ...schedule, name: "Later Run", prompt: "run after deletion", deliverTarget: "43" },
+      );
+      await app.automations.tick();
+      await expect
+        .poll(async () => {
+          const { runs } = await api<{ readonly runs: AutomationRunRecord[] }>(
+            app,
+            "GET",
+            `/v1/automations/${later.id}/runs`,
+          );
+          return runs[0]?.status;
+        })
+        .toBe("succeeded");
+      expect(sent).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            target: "42",
+            text: expect.stringContaining("finish after deletion"),
+          }),
+          expect.objectContaining({
+            target: "43",
+            text: expect.stringContaining("run after deletion"),
+          }),
+        ]),
+      );
+      expect(sent).toHaveLength(2);
+    },
+  );
+
+  it("returns 404 after an in-flight manual test is deleted and still delivers its reply", async () => {
+    const { app, sent, started, resume } = await createPausedRunApp();
+    const { automation } = await api<{ readonly automation: AutomationRecord }>(
+      app,
+      "POST",
+      "/v1/automations",
+      {
+        agent: "ops",
+        name: "Deleted Manual Test",
+        triggerType: "once",
+        enabled: false,
+        prompt: "finish manual test",
+        deliverTarget: "42",
+      },
+    );
+    const testResponse = fetch(`${app.url}/v1/automations/${automation.id}/test`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${app.token}` },
+    });
+    await started;
+    await api(app, "DELETE", `/v1/automations/${automation.id}`);
+    resume();
+
+    const response = await testResponse;
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: "automation_run_not_found" });
+    expect(sent).toEqual([
+      expect.objectContaining({
+        target: "42",
+        text: expect.stringContaining("finish manual test"),
+      }),
+    ]);
   });
 
   it("kills timed-out script process groups and recovers stale runs + enforces schema guard", async () => {
