@@ -45,6 +45,77 @@ function sanitizeFileName(raw: string): string {
   return safe || "file.bin";
 }
 
+function readRichText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(readRichText).join("");
+  if (typeof value !== "object" || value === null) return "";
+
+  const text = "text" in value ? value.text : undefined;
+  const alternative = "alternative_text" in value ? value.alternative_text : undefined;
+  const expression = "expression" in value ? value.expression : undefined;
+  const rows =
+    "cells" in value && Array.isArray(value.cells)
+      ? value.cells.map((row: unknown) =>
+          Array.isArray(row) ? row.map(readRichText).join(" | ") : "",
+        )
+      : [];
+  return [
+    readRichText(text ?? alternative ?? expression),
+    "summary" in value ? readRichText(value.summary) : "",
+    ...("blocks" in value && Array.isArray(value.blocks) ? value.blocks.map(readRichText) : []),
+    ...("items" in value && Array.isArray(value.items) ? value.items.map(readRichText) : []),
+    ...rows,
+    "caption" in value ? readRichText(value.caption) : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function readRichQuoteText(value: readonly unknown[] | undefined): string {
+  return value?.map(readRichText).filter(Boolean).join("\n") ?? "";
+}
+
+function isForumTopicService(msg: TelegramMessage): boolean {
+  return Boolean(
+    msg.forum_topic_created ??
+    msg.forum_topic_edited ??
+    msg.forum_topic_closed ??
+    msg.forum_topic_reopened ??
+    msg.general_forum_topic_hidden ??
+    msg.general_forum_topic_unhidden,
+  );
+}
+
+function describeReplyMedia(target: TelegramMessage): string[] {
+  const media: string[] = [];
+  if (target.photo?.length) media.push("photo");
+  for (const kind of ["document", "audio", "voice", "video"] as const) {
+    const item = target[kind];
+    if (item && !(kind === "document" && target.animation)) {
+      media.push(item.file_name ? `${kind} (${item.file_name})` : kind);
+    }
+  }
+  return media;
+}
+
+function extractReply(msg: TelegramMessage): InboundMessage["reply"] {
+  const original = msg.reply_to_message;
+  if (original && isForumTopicService(original)) return undefined;
+
+  const quote = msg.quote?.text?.trim() || readRichQuoteText(msg.quote?.rich_texts).trim();
+  const text =
+    original?.text?.trim() ||
+    readRichText(original?.rich_message).trim() ||
+    original?.caption?.trim();
+  const media = original ? describeReplyMedia(original) : [];
+  if (!quote && !text && !media.length) return undefined;
+  return {
+    ...(quote ? { quote } : {}),
+    ...(text ? { text } : {}),
+    ...(media.length ? { media } : {}),
+  };
+}
+
 function extractRawAttachments(msg: TelegramMessage): InboundAttachment[] {
   const attachments: InboundAttachment[] = [];
   if (msg.photo && msg.photo.length > 0) {
@@ -484,21 +555,20 @@ export class TelegramChannel {
       }),
     );
 
-    const text = (msg.text ?? msg.caption ?? "").trim();
-    if (!text && downloaded.length === 0) {
+    if (!rawText && downloaded.length === 0) {
       return;
     }
 
-    const senderName = msg.from?.username ? `@${msg.from.username}` : msg.from?.first_name;
     const inbound: InboundMessage = {
       connectionId: this.connectionId,
       platform: "telegram",
       externalChatId: String(msg.chat.id),
       externalThreadId: msg.message_thread_id !== undefined ? String(msg.message_thread_id) : "",
       senderId,
-      senderName,
+      senderName: msg.from?.username ? `@${msg.from.username}` : msg.from?.first_name,
       messageId: String(msg.message_id),
-      text,
+      text: rawText,
+      reply: extractReply(msg),
       attachments: downloaded,
       receivedAt: msg.date * 1000,
     };
