@@ -111,6 +111,45 @@ async function api<T>(
 }
 
 describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
+  it("returns only the final text segment and preserves progress in thread history", async () => {
+    const { app } = setupApp({
+      onTurn: async (turn) => {
+        turn.say("Checking files. ");
+        await turn.tool("read", "{}");
+        turn.say("Checking results. ");
+        await turn.tool("bash", "{}");
+        turn.say("All ");
+        turn.say("checks passed.");
+      },
+    });
+    await app.start();
+    await api(app, "POST", "/v1/agents", { slug: "coder", name: "Coder", harness: "alpha" });
+
+    const result = await api<{
+      readonly threadId: string;
+      readonly messageId: string;
+      readonly reply: string;
+    }>(app, "POST", "/v1/ask", { agent: "coder", prompt: "Run checks" });
+    expect(result.status).toBe(200);
+    expect(result.data.reply).toBe("All checks passed.");
+
+    const history = await api<{
+      readonly messages: readonly {
+        readonly id: string;
+        readonly role: string;
+        readonly content: string;
+      }[];
+    }>(app, "GET", `/v1/threads/${result.data.threadId}/read`);
+    expect(history.status).toBe(200);
+    expect(history.data.messages).toContainEqual(
+      expect.objectContaining({
+        id: result.data.messageId,
+        role: "assistant",
+        content: "Checking files. Checking results. All checks passed.",
+      }),
+    );
+  });
+
   it("enforces Bearer auth, injects per-agent .env, and supports multi-turn & concurrent threads", async () => {
     const { app } = setupApp();
     await app.start();
@@ -536,6 +575,48 @@ describe("Thread status, wait, and parent-child delegation", () => {
     app.store.markThreadTurnStarted(stale.id);
     expect(app.threads.recoverStaleThreads()).toBe(1);
     expect(app.store.getThread(stale.id)?.status).toBe("interrupted");
+  });
+
+  it("includes full child turn output in parent completion evidence", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-child-evidence-test-"));
+    const { harness, turns } = createControlledHarness();
+    const app = createAnvaApp({ home, port: 0, harness });
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    await app.start();
+    await api(app, "POST", "/v1/agents", { slug: "main", name: "Main", harness: "ctrl" });
+    await api(app, "POST", "/v1/agents", { slug: "coder", name: "Coder", harness: "alt" });
+
+    const parentAsk = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
+      agent: "main",
+      prompt: "parent turn",
+      async: true,
+    });
+    const parentId = parentAsk.data.threadId;
+    await waitUntil(() => turns.length === 1);
+    turns[0]!.complete("parent ready");
+    await waitUntil(() => app.store.getThread(parentId)?.status === "completed");
+
+    await api(app, "POST", "/v1/ask", {
+      agent: "coder",
+      parentThreadId: parentId,
+      notifyParent: true,
+      async: true,
+      prompt: "inspect child evidence",
+    });
+    await waitUntil(() => turns.length === 2);
+    turns[1]!.emitDelta("Result discovered before the tool.");
+    turns[1]!.emitTool("read");
+    turns[1]!.complete();
+
+    await waitUntil(() => turns.length === 3);
+    expect(turns[2]!.prompt).toContain("Result discovered before the tool.");
+    expect(turns[2]!.prompt).not.toContain("Output: (empty)");
+    turns[2]!.complete("noted");
+    await waitUntil(() => app.store.getThread(parentId)?.status === "completed");
   });
 
   it("coalesces concurrent child completions when parent is busy and delivers channel reply with NO_REPLY support", async () => {

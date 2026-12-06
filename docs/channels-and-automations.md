@@ -50,6 +50,7 @@ anva agent env set main TELEGRAM_ALLOWED_USER_IDS "123456789,987654321"
 ### Interaction behavior
 
 - **1:1 thread mapping**: Each DM chat (or each `message_thread_id` in Threaded Mode) maps to a single persistent Anva thread. Topics can be renamed anytime with `anva thread rename`.
+- **Replies and quotes**: Anva prepends a bounded, read-only `<reply_context>` block to the harness prompt with the selected quote and any available replied-message text or media metadata. Anva does not download replied-to media. Local history and search record only the user's own text and current-message attachment markers for the incoming message.
 - **Follow-up messages**: Telegram confirms how OAR delivered each follow-up. “⏩ Steered into the current turn.” means the message joins the active turn and shares its reply. “⏳ Queued for the next turn.” means the message waits for a separate turn and reply. Devin can steer when its CLI advertises support for mid-turn prompts.
 - **Reactions, live text segments, and tool trace**: Inbound messages receive a `👀` reaction and typing indicators. Assistant text emitted before a tool call is sent as its own live message; Anva also updates a single status message with live tool progress (for example `🔧 read → bash → edit`).
 - **Message formatting**: Replies and proactive text use [Rich Messages](https://core.telegram.org/bots/api#rich-messages), which require Bot API 10.1 or later. Anva sends each text message as a single Markdown payload. Telegram renders native tables, supported HTML tags, and standalone media links according to its [Rich Markdown rules](https://core.telegram.org/bots/api#rich-markdown-style). Telegram rejects messages that exceed its [rich message limits](https://core.telegram.org/bots/api#rich-message-limits).
@@ -103,7 +104,7 @@ Scripts run in an isolated process group and terminate cleanly along with any ch
 
 - **Fixed `skip` overlap policy**: If a prior run for the same automation is still active, the scheduled tick is recorded as `skipped` instead of queuing concurrent runs.
 - **Delivery targets (`--deliver`)**: Accepts `th_xxx`, `<chatId>[:<topicId>]`, or `none`. When created from inside an active session (`ANVA_THREAD_ID` set), `--deliver` defaults to that originating thread; outside a session it defaults to no channel delivery.
-- **Silent suppression (`NO_REPLY`)**: In prompt-driven automations, if the agent determines there is nothing actionable to report, replying with the exact string `NO_REPLY` suppresses channel delivery while still recording the run as `succeeded`.
+- **Silent suppression (`NO_REPLY`)**: In prompt-driven automations, if the agent determines there is nothing actionable to report, replying with the exact string `NO_REPLY` as its final reply (the text after the last tool call) suppresses channel delivery while still recording the run as `succeeded`.
 
 ### Examples
 

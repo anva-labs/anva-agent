@@ -90,9 +90,9 @@ anva agent env unset main GITHUB_TOKEN
 Start a new thread or continue an existing one:
 
 ```sh
-anva ask main "Summarize today's git status in ~/DevProjects."
+anva ask --agent main "Summarize today's git status in ~/DevProjects."
 anva ask --thread <thread_id> "Now check the latest commit message."
-anva ask main "Run tests in the background." --async
+anva ask --agent main "Run tests in the background." --async
 ```
 
 You can also override the backend for a new thread with `--harness <id>`, or switch models within an existing thread using `--model <model>`.

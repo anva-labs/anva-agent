@@ -49,10 +49,20 @@ export interface TelegramMessage {
   readonly text?: string;
   readonly caption?: string;
   readonly photo?: readonly TelegramPhotoSize[];
+  readonly animation?: TelegramMediaItem;
   readonly document?: TelegramDocument;
   readonly audio?: TelegramMediaItem;
   readonly voice?: TelegramMediaItem;
   readonly video?: TelegramMediaItem;
+  readonly reply_to_message?: TelegramMessage;
+  readonly quote?: { readonly text?: string; readonly rich_texts?: readonly unknown[] };
+  readonly rich_message?: { readonly blocks?: readonly unknown[] };
+  readonly forum_topic_created?: object;
+  readonly forum_topic_edited?: object;
+  readonly forum_topic_closed?: object;
+  readonly forum_topic_reopened?: object;
+  readonly general_forum_topic_hidden?: object;
+  readonly general_forum_topic_unhidden?: object;
 }
 
 export interface TelegramUpdate {

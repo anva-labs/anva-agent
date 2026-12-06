@@ -9,6 +9,12 @@ export interface InboundAttachment {
   readonly localPath?: string;
 }
 
+export interface InboundReplyContext {
+  readonly quote?: string;
+  readonly text?: string;
+  readonly media?: readonly string[];
+}
+
 export interface InboundMessage {
   readonly connectionId: string;
   readonly platform: ChannelPlatform;
@@ -18,6 +24,7 @@ export interface InboundMessage {
   readonly senderName?: string;
   readonly messageId: string;
   readonly text: string;
+  readonly reply?: InboundReplyContext;
   readonly attachments: readonly InboundAttachment[];
   readonly receivedAt: number;
 }

@@ -59,8 +59,16 @@ function createTestApp(options: {
             return Promise.resolve("prompted");
           }
           const reply = () => {
-            const textReply = options.replyMode === "no_reply" ? "NO_REPLY" : `agent-saw:${text}`;
-            callbacks.onTextDelta(textReply);
+            if (options.replyMode === "no_reply") {
+              callbacks.onTextDelta("Reading transcripts.");
+              callbacks.onToolCallStarted?.("read");
+              callbacks.onTextDelta("Checking memory.");
+              callbacks.onToolCallStarted?.("bash");
+              callbacks.onTextDelta("NO_");
+              callbacks.onTextDelta("REPLY");
+            } else {
+              callbacks.onTextDelta(`agent-saw:${text}`);
+            }
             callbacks.onTurnEnded({ kind: "completed" });
           };
           if (options.beforeReply) {
@@ -218,7 +226,7 @@ describe("Phase 3 Script-first Automation", () => {
     expect(sent[0]?.target).toBe("42");
   });
 
-  it("stays silent when agent replies NO_REPLY and delivers pure-script stdout", async () => {
+  it("stays silent when the final reply is NO_REPLY after tool progress and delivers pure-script stdout", async () => {
     const sent: ChannelSendInput[] = [];
     const { app, home } = createTestApp({ sent, replyMode: "no_reply" });
     await app.start();
@@ -229,7 +237,7 @@ describe("Phase 3 Script-first Automation", () => {
 
     await api(app, "POST", "/v1/agents", { slug: "ops", name: "Ops", harness: "mock" });
 
-    // Prompt-only job replying NO_REPLY does not push notification
+    // Prompt-only job with tool progress and a final NO_REPLY does not push a notification.
     const silent = await api<{ readonly automation: AutomationRecord }>(
       app,
       "POST",

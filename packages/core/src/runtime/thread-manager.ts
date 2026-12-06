@@ -23,7 +23,7 @@ interface TurnWaiter {
   resolve(result: AskResult): void;
   reject(error: Error): void;
   onToolCall?: (toolName: string) => void;
-  onTextSegment?: (text: string, endOffset: number) => void;
+  onTextSegment?: (text: string) => void;
   steered: boolean;
 }
 
@@ -72,7 +72,7 @@ export interface AskInput {
   readonly images?: readonly HarnessInputImage[];
   readonly onDelivered?: (landed: HarnessDeliverLanded) => void;
   readonly onToolCall?: (toolName: string) => void;
-  readonly onTextSegment?: (text: string, endOffset: number) => void;
+  readonly onTextSegment?: (text: string) => void;
 }
 
 export type AskResult =
@@ -732,14 +732,13 @@ export class ThreadManager {
   }
 
   private flushTextSegment(session: ActiveThread): void {
-    const endOffset = session.turnText.length;
     const segment = session.turnText.slice(session.textSegmentStart);
-    session.textSegmentStart = endOffset;
+    session.textSegmentStart = session.turnText.length;
     if (!segment.trim()) {
       return;
     }
     for (const waiter of session.currentWaiters) {
-      waiter.onTextSegment?.(segment, endOffset);
+      waiter.onTextSegment?.(segment);
     }
   }
 
@@ -840,22 +839,22 @@ export class ThreadManager {
   }
 
   private handleTurnEnded(session: ActiveThread, outcome: HarnessTurnEnd): void {
-    const rawReply = session.turnText;
+    const turnText = session.turnText;
+    const reply = turnText.slice(session.textSegmentStart);
     session.turnText = "";
     session.textSegmentStart = 0;
     const now = Date.now();
     session.lastActivityAt = now;
 
     const waiters = session.currentWaiters.splice(0, session.currentWaiters.length);
-    const reply = rawReply;
 
     let messageId = "";
-    if (reply.length > 0) {
+    if (turnText.length > 0) {
       const saved = this.store.insertMessage({
         agentSlug: session.agentSlug,
         threadId: session.threadId,
         role: "assistant",
-        content: reply,
+        content: turnText,
       });
       messageId = saved.id;
     }
@@ -923,7 +922,7 @@ export class ThreadManager {
 
     const consumedByWait = this.notifyThreadWaitListeners(session.threadId);
     if (notifySpec && !consumedByWait && !(finalStatus === "aborted" && stoppedByParent)) {
-      const clipped = clipText(reply, PREVIEW_CHAR_CAP);
+      const clipped = clipText(turnText, PREVIEW_CHAR_CAP);
       this.enqueueParentNotice({
         parentThreadId: notifySpec.parentThreadId,
         childThreadId: session.threadId,
