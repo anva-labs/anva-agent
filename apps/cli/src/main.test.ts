@@ -9,7 +9,7 @@ import {
   type HarnessSessionCallbacks,
   type HarnessSessionHandle,
 } from "@anva/core";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { runCli } from "./main.ts";
 
 function createMockHarness(): HarnessAdapter {
@@ -123,22 +123,67 @@ describe("@anva/cli", () => {
     cleanups.push(async () => {
       rmSync(home, { recursive: true, force: true });
     });
-    const env: NodeJS.ProcessEnv = { ...process.env, ANVA_HOME: home };
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ANVA_HOME: home,
+      ANVA_AGENT_SLUG: "session-agent",
+    };
     delete env.ANVA_API;
     delete env.ANVA_TOKEN;
-    delete env.ANVA_AGENT_SLUG;
     delete env.ANVA_THREAD_ID;
 
     const invalidCases = [
       ["ask", "coder", "hello"],
       ["ask", "--thread", "th_1", "hello", "extra"],
       ["ask", "--agent", "coder", "--thread", "th_1", "hello"],
+      ["ask", "--agent", "--thread", "hello"],
+      ["ask", "--thread", "--agent", "hello"],
+      ["ask", "--thread=", "hello"],
+      ["ask", "--agent", " ", "hello"],
+      ["ask", "hello", "--thread"],
+      ["ask", "--harness", "--thread", "hello"],
     ];
 
     for (const argv of invalidCases) {
       const result = await runCli(argv, env);
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain("error: invalid_args");
+    }
+  });
+
+  it("continues an ask without sending the session agent", async () => {
+    const requests: Array<{
+      readonly method: string;
+      readonly url: string;
+      readonly body: unknown;
+    }> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const request = new Request(input, init);
+      requests.push({
+        method: request.method,
+        url: request.url,
+        body: await request.json(),
+      });
+      return Response.json({ async: false, threadId: "th_target", reply: "ok" });
+    });
+
+    try {
+      const env: NodeJS.ProcessEnv = {
+        ANVA_API: "http://anva-test.invalid",
+        ANVA_TOKEN: "test-only",
+        ANVA_AGENT_SLUG: "session-agent",
+      };
+      const result = await runCli(["ask", "--thread=th_target", "--", "--agent"], env);
+
+      expect(result.exitCode).toBe(0);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toEqual({
+        method: "POST",
+        url: "http://anva-test.invalid/v1/ask",
+        body: { threadId: "th_target", prompt: "--agent" },
+      });
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 
