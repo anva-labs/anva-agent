@@ -49,6 +49,7 @@ export interface TelegramMessage {
   readonly text?: string;
   readonly caption?: string;
   readonly photo?: readonly TelegramPhotoSize[];
+  readonly animation?: TelegramMediaItem;
   readonly document?: TelegramDocument;
   readonly audio?: TelegramMediaItem;
   readonly voice?: TelegramMediaItem;

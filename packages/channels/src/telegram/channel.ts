@@ -71,6 +71,10 @@ function readRichText(value: unknown): string {
     .join("\n");
 }
 
+function readRichQuoteText(value: readonly unknown[] | undefined): string {
+  return value?.map(readRichText).filter(Boolean).join("\n") ?? "";
+}
+
 function isForumTopicService(msg: TelegramMessage): boolean {
   return Boolean(
     msg.forum_topic_created ??
@@ -87,7 +91,9 @@ function describeReplyMedia(target: TelegramMessage): string[] {
   if (target.photo?.length) media.push("photo");
   for (const kind of ["document", "audio", "voice", "video"] as const) {
     const item = target[kind];
-    if (item) media.push(item.file_name ? `${kind} (${item.file_name})` : kind);
+    if (item && !(kind === "document" && target.animation)) {
+      media.push(item.file_name ? `${kind} (${item.file_name})` : kind);
+    }
   }
   return media;
 }
@@ -96,7 +102,7 @@ function extractReply(msg: TelegramMessage): InboundMessage["reply"] {
   const original = msg.reply_to_message;
   if (original && isForumTopicService(original)) return undefined;
 
-  const quote = msg.quote?.text?.trim() || readRichText(msg.quote?.rich_texts).trim();
+  const quote = msg.quote?.text?.trim() || readRichQuoteText(msg.quote?.rich_texts).trim();
   const text =
     original?.text?.trim() ||
     readRichText(original?.rich_message).trim() ||
