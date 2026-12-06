@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -398,7 +398,18 @@ describe("Phase 3 Script-first Automation", () => {
   );
 
   it("returns 404 after an in-flight manual test is deleted and still delivers its reply", async () => {
-    const { app, sent, started, resume } = await createPausedRunApp();
+    const sent: ChannelSendInput[] = [];
+    const { app, home } = createTestApp({ sent });
+    await app.start();
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+    await api(app, "POST", "/v1/agents", { slug: "ops", name: "Ops", harness: "mock" });
+
+    const agentHome = join(home, "agents", "ops");
+    const startedPath = join(agentHome, "delete-script-started");
+    const releasePath = join(agentHome, "delete-script-release");
     const { automation } = await api<{ readonly automation: AutomationRecord }>(
       app,
       "POST",
@@ -408,6 +419,7 @@ describe("Phase 3 Script-first Automation", () => {
         name: "Deleted Manual Test",
         triggerType: "once",
         enabled: false,
+        scriptCommand: `touch delete-script-started; while [ ! -f delete-script-release ]; do sleep 0.02; done; printf '%s' '{"runAgent":true,"context":{"stage":"preflight"}}'`,
         prompt: "finish manual test",
         deliverTarget: "42",
       },
@@ -416,9 +428,9 @@ describe("Phase 3 Script-first Automation", () => {
       method: "POST",
       headers: { authorization: `Bearer ${app.token}` },
     });
-    await started;
+    await expect.poll(() => existsSync(startedPath)).toBe(true);
     await api(app, "DELETE", `/v1/automations/${automation.id}`);
-    resume();
+    writeFileSync(releasePath, "release");
 
     const response = await testResponse;
     expect(response.status).toBe(404);
@@ -426,7 +438,7 @@ describe("Phase 3 Script-first Automation", () => {
     expect(sent).toEqual([
       expect.objectContaining({
         target: "42",
-        text: expect.stringContaining("finish manual test"),
+        text: expect.stringContaining('"stage": "preflight"'),
       }),
     ]);
   });
