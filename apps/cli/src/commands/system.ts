@@ -1,6 +1,12 @@
 import { resolve } from "node:path";
 import { createChannelRouter } from "@anva/channels";
-import { AnvaError, type AskResult, createAnvaApp, type HarnessStatus } from "@anva/core";
+import {
+  AnvaError,
+  type AskResult,
+  createAnvaApp,
+  type HarnessStatus,
+  validateSlug,
+} from "@anva/core";
 import { defineCommand } from "citty";
 import { apiRequest, emitResult, getCliRuntime, resolveConnection } from "../context.ts";
 
@@ -113,6 +119,9 @@ export const askCommand = defineCommand({
       if (!value || !value.trim() || value.trimStart().startsWith("-")) {
         const expected = key === "agent" ? "agent slug" : "thread ID";
         throw new AnvaError("invalid_args", `${flag} requires a non-empty ${expected}.`);
+      }
+      if (key === "agent") {
+        validateSlug(value.trim());
       }
       selectors[key] = value;
     }

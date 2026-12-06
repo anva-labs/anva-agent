@@ -149,6 +149,16 @@ describe("@anva/cli", () => {
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain("error: invalid_args");
     }
+
+    const invalidSlugCases = [
+      ["ask", "--agent", "Team Bot", "hello"],
+      ["ask", "--agent=broken.slug", "--agent=coder", "hello"],
+    ];
+    for (const argv of invalidSlugCases) {
+      const result = await runCli(argv, env);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("error: agent_slug_invalid");
+    }
   });
 
   it("continues an ask without sending the session agent", async () => {
