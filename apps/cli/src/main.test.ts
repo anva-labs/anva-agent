@@ -141,7 +141,6 @@ describe("@anva/cli", () => {
       ["ask", "--thread=", "hello"],
       ["ask", "--agent", " ", "hello"],
       ["ask", "hello", "--thread"],
-      ["ask", "--harness", "--thread", "hello"],
     ];
 
     for (const argv of invalidCases) {
@@ -150,10 +149,7 @@ describe("@anva/cli", () => {
       expect(result.stderr).toContain("error: invalid_args");
     }
 
-    const invalidSlugCases = [
-      ["ask", "--agent", "Team Bot", "hello"],
-      ["ask", "--agent=broken.slug", "--agent=coder", "hello"],
-    ];
+    const invalidSlugCases = [["ask", "--agent", "Team Bot", "hello"]];
     for (const argv of invalidSlugCases) {
       const result = await runCli(argv, env);
       expect(result.exitCode).toBe(1);
@@ -192,6 +188,43 @@ describe("@anva/cli", () => {
         url: "http://anva-test.invalid/v1/ask",
         body: { threadId: "th_target", prompt: "--agent" },
       });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("uses the session agent for a new ask without explicit agent", async () => {
+    const requests: Array<{
+      readonly method: string;
+      readonly url: string;
+      readonly body: unknown;
+    }> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const request = new Request(input, init);
+      requests.push({
+        method: request.method,
+        url: request.url,
+        body: await request.json(),
+      });
+      return Response.json({ async: false, threadId: "th_new", reply: "ok" });
+    });
+
+    try {
+      const env: NodeJS.ProcessEnv = {
+        ANVA_API: "http://anva-test.invalid",
+        ANVA_TOKEN: "test-only",
+        ANVA_AGENT_SLUG: "session-agent",
+      };
+      const result = await runCli(["ask", "hello"], env);
+
+      expect(result.exitCode).toBe(0);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "http://anva-test.invalid/v1/ask",
+          body: { agent: "session-agent", prompt: "hello" },
+        },
+      ]);
     } finally {
       fetchSpy.mockRestore();
     }

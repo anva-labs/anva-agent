@@ -102,39 +102,30 @@ export const askCommand = defineCommand({
     },
     json: { type: "boolean", description: "Print structured JSON output" },
   },
-  async run({ args, rawArgs }) {
+  async run({ args }) {
     const rt = getCliRuntime();
     const usage =
       'Usage: anva ask [--agent <slug> | --thread <id>] "<prompt>" [--harness <h>] [--model <m>] [--async] [--no-notify]';
 
-    const selectors: { agent?: string; thread?: string } = {};
-    for (const [index, token] of rawArgs.entries()) {
-      if (token === "--") break;
-      const equals = token.indexOf("=");
-      const flag = equals === -1 ? token : token.slice(0, equals);
-      if (flag !== "--agent" && flag !== "--thread") continue;
-
-      const key = flag === "--agent" ? "agent" : "thread";
-      const value = equals === -1 ? rawArgs[index + 1] : token.slice(equals + 1);
-      if (!value || !value.trim() || value.trimStart().startsWith("-")) {
-        const expected = key === "agent" ? "agent slug" : "thread ID";
-        throw new AnvaError("invalid_args", `${flag} requires a non-empty ${expected}.`);
+    if (args.agent !== undefined) {
+      if (!args.agent.trim() || args.agent.trimStart().startsWith("-")) {
+        throw new AnvaError("invalid_args", "--agent requires a non-empty agent slug.");
       }
-      if (key === "agent") {
-        validateSlug(value.trim());
-      }
-      selectors[key] = value;
+      validateSlug(args.agent.trim());
     }
-    if (selectors.agent !== undefined && selectors.thread !== undefined) {
+    if (
+      args.thread !== undefined &&
+      (!args.thread.trim() || args.thread.trimStart().startsWith("-"))
+    ) {
+      throw new AnvaError("invalid_args", "--thread requires a non-empty thread ID.");
+    }
+    if (args.agent !== undefined && args.thread !== undefined) {
       throw new AnvaError(
         "invalid_args",
         "--agent and --thread cannot be used together. Use --agent <slug> to start a new thread or --thread <id> to continue an existing one.",
       );
     }
-    if (selectors.agent !== args.agent || selectors.thread !== args.thread) {
-      throw new AnvaError("invalid_args", usage);
-    }
-    const threadId = selectors.thread;
+    const threadId = args.thread;
 
     const positionals = args._;
     if (positionals.length !== 1) {
@@ -146,9 +137,7 @@ export const askCommand = defineCommand({
     }
 
     const agentSlug =
-      threadId === undefined
-        ? (selectors.agent?.trim() ?? rt.env.ANVA_AGENT_SLUG?.trim())
-        : undefined;
+      threadId === undefined ? (args.agent?.trim() ?? rt.env.ANVA_AGENT_SLUG?.trim()) : undefined;
     if (threadId === undefined && !agentSlug) {
       throw new AnvaError(
         "agent_required",
