@@ -94,18 +94,28 @@ export const askCommand = defineCommand({
     },
     harness: { type: "string", description: "Override harness when starting a new thread" },
     model: { type: "string", description: "Override or switch model on current harness" },
-    async: { type: "boolean", description: "Return immediately after queueing the prompt" },
+    wait: {
+      type: "boolean",
+      description: "Wait for the reply instead of returning after dispatch",
+    },
     notify: {
       type: "boolean",
       description:
-        "Notify parent thread on completion with --async (default true in a session; pass --no-notify to disable)",
+        "Notify the parent on completion (default when a parent is set and not waiting; use --no-notify to disable)",
     },
     json: { type: "boolean", description: "Print structured JSON output" },
   },
-  async run({ args }) {
+  async run({ args, cmd }) {
     const rt = getCliRuntime();
     const usage =
-      'Usage: anva ask [--agent <slug> | --thread <id>] "<prompt>" [--harness <h>] [--model <m>] [--async] [--no-notify]';
+      'Usage: anva ask [--agent <slug> | --thread <id>] "<prompt>" [--harness <h>] [--model <m>] [--wait] [--no-notify]';
+
+    const unknownOption = Object.keys(args).find(
+      (key) => key !== "_" && !Object.hasOwn(cmd.args ?? {}, key),
+    );
+    if (unknownOption) {
+      throw new AnvaError("invalid_args", `Unknown option "${unknownOption}". ${usage}`);
+    }
 
     if (args.agent !== undefined) {
       if (!args.agent.trim() || args.agent.trimStart().startsWith("-")) {
@@ -156,8 +166,8 @@ export const askCommand = defineCommand({
         : envParent) ||
       undefined;
 
-    if (args.notify === true && !args.async) {
-      throw new AnvaError("invalid_args", "--notify can only be used together with --async.");
+    if (args.wait && args.notify === true) {
+      throw new AnvaError("invalid_args", "--wait and --notify cannot be used together.");
     }
     if (args.notify === true && !parentThreadId) {
       throw new AnvaError(
@@ -166,25 +176,26 @@ export const askCommand = defineCommand({
       );
     }
 
-    const notifyParent = Boolean(args.async && parentThreadId && args.notify !== false);
     const conn = resolveConnection(rt.env);
 
     const res = await apiRequest<AskResult>(conn, "POST", "/v1/ask", {
       ...(agentSlug ? { agent: agentSlug } : {}),
       ...(threadId !== undefined ? { threadId } : {}),
       ...(parentThreadId ? { parentThreadId } : {}),
-      ...(args.async ? { notifyParent } : {}),
+      ...(args.notify !== undefined ? { notifyParent: args.notify } : {}),
       prompt,
       ...(args.harness ? { harness: args.harness } : {}),
       ...(args.model !== undefined ? { model: args.model } : {}),
-      ...(args.async ? { async: true } : {}),
+      ...(args.wait ? { wait: true } : {}),
     });
 
     if (res.async) {
+      const action = threadId === undefined ? "Started thread" : "Sent to thread";
+      const notifyParent = parentThreadId && args.notify !== false;
       emitResult(
         args.json,
         res,
-        `Started thread ${res.threadId} (turn #${res.turnSeq}${notifyParent ? ", will notify parent" : ""})`,
+        `${action} ${res.threadId} (turn #${res.turnSeq}${notifyParent ? ", will notify parent" : ""})`,
       );
       return;
     }

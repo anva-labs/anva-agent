@@ -85,8 +85,6 @@ export {
   type ChildCompletionNotice,
   type ThreadRuntimeStatus,
   type ThreadStatusDetail,
-  type ThreadWaitItem,
-  type ThreadWaitResult,
 } from "./runtime/thread-manager.ts";
 export {
   AutomationEngine,

@@ -92,8 +92,10 @@ Start a new thread or continue an existing one:
 ```sh
 anva ask --agent main "Summarize today's git status in ~/DevProjects."
 anva ask --thread <thread_id> "Now check the latest commit message."
-anva ask --agent main "Run tests in the background." --async
+anva ask --agent main "Run quick checks and print the results." --wait
 ```
+
+`anva ask` returns the thread ID after dispatch by default. Inside an agent session, the current thread becomes the parent and is notified when the dispatched turn finishes. Use `--no-notify` to opt out, or `--wait` to return the reply directly instead.
 
 You can also override the backend for a new thread with `--harness <id>`, or switch models within an existing thread using `--model <model>`.
 
@@ -102,7 +104,6 @@ Inspect and manage threads:
 ```sh
 anva thread list [--agent main] [--children] [--parent <thread_id>]
 anva thread status <thread_id>
-anva thread wait <thread_id...> [--timeout <seconds>] [--any]
 anva thread rename <thread_id> "Repo review"
 anva thread stop <thread_id>
 ```
