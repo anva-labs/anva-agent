@@ -129,7 +129,7 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
       readonly threadId: string;
       readonly messageId: string;
       readonly reply: string;
-    }>(app, "POST", "/v1/ask", { agent: "coder", prompt: "Run checks" });
+    }>(app, "POST", "/v1/ask", { agent: "coder", prompt: "Run checks", wait: true });
     expect(result.status).toBe(200);
     expect(result.data.reply).toBe("All checks passed.");
 
@@ -172,7 +172,7 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
       app,
       "POST",
       "/v1/ask",
-      { agent: "coder", prompt: "hello" },
+      { agent: "coder", prompt: "hello", wait: true },
     );
     expect(turn1.status).toBe(200);
     expect(turn1.data.reply).toBe("echo:hello|env=secret-xyz-999|model=default");
@@ -182,7 +182,7 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
       app,
       "POST",
       "/v1/ask",
-      { threadId: turn1.data.threadId, prompt: "follow-up" },
+      { threadId: turn1.data.threadId, prompt: "follow-up", wait: true },
     );
     expect(turn2.status).toBe(200);
     expect(turn2.data.threadId).toBe(turn1.data.threadId);
@@ -193,10 +193,12 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
       api<{ readonly threadId: string; readonly reply: string }>(app, "POST", "/v1/ask", {
         agent: "coder",
         prompt: "parallel-1",
+        wait: true,
       }),
       api<{ readonly threadId: string; readonly reply: string }>(app, "POST", "/v1/ask", {
         agent: "coder",
         prompt: "parallel-2",
+        wait: true,
       }),
     ]);
     expect(rA.data.threadId).not.toBe(rB.data.threadId);
@@ -213,7 +215,7 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
       app,
       "POST",
       "/v1/ask",
-      { agent: "coder", prompt: "slow" },
+      { agent: "coder", prompt: "slow", wait: true },
     );
 
     // Wait briefly until thread is persisted and active turn is running
@@ -236,6 +238,7 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
     const steeredPromise = api<{ readonly reply: string }>(app, "POST", "/v1/ask", {
       threadId,
       prompt: "extra-hint",
+      wait: true,
     });
 
     const [firstRes, steeredRes] = await Promise.all([firstPromise, steeredPromise]);
@@ -264,7 +267,7 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
       app,
       "POST",
       "/v1/ask",
-      { agent: "coder", prompt: "user-task", async: true },
+      { agent: "coder", prompt: "user-task" },
     );
     expect(first.status).toBe(200);
     const { threadId, turnSeq } = first.data;
@@ -289,7 +292,6 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
       const followUp = await api<{ readonly turnSeq: number }>(app, "POST", "/v1/ask", {
         threadId,
         prompt: "user-hint",
-        async: true,
       });
       expect(followUp.status).toBe(200);
       expect(followUp.data.turnSeq).toBe(turnSeq);
@@ -325,7 +327,7 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
       app,
       "POST",
       "/v1/ask",
-      { agent: "coder", prompt: "initial" },
+      { agent: "coder", prompt: "initial", wait: true },
     );
     expect(tAlpha.status).toBe(200);
 
@@ -335,7 +337,7 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
       app,
       "POST",
       "/v1/ask",
-      { agent: "coder", prompt: "new-default" },
+      { agent: "coder", prompt: "new-default", wait: true },
     );
     expect(tBeta.data.reply).toBe("beta:new-default");
 
@@ -371,6 +373,7 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
     const resumed = await api<{ readonly reply: string }>(app, "POST", "/v1/ask", {
       threadId: tAlpha.data.threadId,
       prompt: "after-model-switch",
+      wait: true,
     });
     expect(resumed.status).toBe(200);
     expect(resumed.data.reply).toContain("model=alpha-2");
@@ -427,7 +430,7 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
       app,
       "POST",
       "/v1/ask",
-      { agent: "coder", prompt: "first question" },
+      { agent: "coder", prompt: "first question", wait: true },
     );
     expect(t1.status).toBe(200);
     expect(t1.data.reply).toBe("ack:1");
@@ -436,7 +439,7 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
       app,
       "POST",
       "/v1/ask",
-      { threadId: t1.data.threadId, prompt: "second question" },
+      { threadId: t1.data.threadId, prompt: "second question", wait: true },
     );
     expect(t2.status).toBe(200);
     expect(t2.data.reply).toBe("ack:2");
@@ -552,7 +555,7 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 3000): Promise<vo
   }
 }
 
-describe("Thread status, wait, and parent-child delegation", () => {
+describe("Thread status and parent-child delegation", () => {
   it("persists turn status, exposes live progress in status endpoint, and removes /v1/sessions/*", async () => {
     const home = mkdtempSync(join(tmpdir(), "anva-thread-status-"));
     const { harness, turns } = createControlledHarness();
@@ -576,8 +579,9 @@ describe("Thread status, wait, and parent-child delegation", () => {
       readonly async: true;
       readonly threadId: string;
       readonly turnSeq: number;
-    }>(app, "POST", "/v1/ask", { agent: "main", prompt: "long job", async: true });
+    }>(app, "POST", "/v1/ask", { agent: "main", prompt: "  long job\r\njob details  " });
     expect(started.status).toBe(200);
+    expect(started.data.async).toBe(true);
     expect(started.data.turnSeq).toBe(1);
 
     await waitUntil(() => turns.length === 1);
@@ -585,7 +589,11 @@ describe("Thread status, wait, and parent-child delegation", () => {
     turns[0]!.emitDelta("working on step 1");
 
     const liveStatus = await api<{
-      readonly thread: { readonly status: string; readonly turnSeq: number };
+      readonly thread: {
+        readonly status: string;
+        readonly turnSeq: number;
+        readonly title: string;
+      };
       readonly runtime: {
         readonly running: boolean;
         readonly currentTool: string | null;
@@ -595,6 +603,7 @@ describe("Thread status, wait, and parent-child delegation", () => {
       };
     }>(app, "GET", `/v1/threads/${started.data.threadId}/status`);
     expect(liveStatus.status).toBe(200);
+    expect(liveStatus.data.thread.title).toBe("long job");
     expect(liveStatus.data.thread.status).toBe("running");
     expect(liveStatus.data.runtime.running).toBe(true);
     expect(liveStatus.data.runtime.recentTools).toEqual(["bash"]);
@@ -608,14 +617,21 @@ describe("Thread status, wait, and parent-child delegation", () => {
     const badNotifySync = await api<{ readonly error: string }>(app, "POST", "/v1/ask", {
       agent: "main",
       prompt: "hi",
+      parentThreadId: started.data.threadId,
+      wait: true,
       notifyParent: true,
     });
     expect(badNotifySync.status).toBe(400);
+    const missingParent = await api<{ readonly error: string }>(app, "POST", "/v1/ask", {
+      agent: "main",
+      prompt: "hi",
+      notifyParent: true,
+    });
+    expect(missingParent.status).toBe(400);
     const selfParent = await api<{ readonly error: string }>(app, "POST", "/v1/ask", {
       threadId: started.data.threadId,
       parentThreadId: started.data.threadId,
       notifyParent: true,
-      async: true,
       prompt: "self",
     });
     expect(selfParent.status).toBe(400);
@@ -624,7 +640,6 @@ describe("Thread status, wait, and parent-child delegation", () => {
     await api(app, "POST", "/v1/ask", {
       threadId: started.data.threadId,
       prompt: "fail me",
-      async: true,
     });
     await waitUntil(() => turns.length === 2);
     turns[1]!.fail("quota exceeded");
@@ -634,7 +649,6 @@ describe("Thread status, wait, and parent-child delegation", () => {
     await api(app, "POST", "/v1/ask", {
       threadId: started.data.threadId,
       prompt: "crash me",
-      async: true,
     });
     await waitUntil(() => turns.length === 3);
     turns[2]!.exit("SIGKILL");
@@ -664,7 +678,6 @@ describe("Thread status, wait, and parent-child delegation", () => {
     const parentAsk = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
       agent: "main",
       prompt: "parent turn",
-      async: true,
     });
     const parentId = parentAsk.data.threadId;
     await waitUntil(() => turns.length === 1);
@@ -674,8 +687,6 @@ describe("Thread status, wait, and parent-child delegation", () => {
     await api(app, "POST", "/v1/ask", {
       agent: "coder",
       parentThreadId: parentId,
-      notifyParent: true,
-      async: true,
       prompt: "inspect child evidence",
     });
     await waitUntil(() => turns.length === 2);
@@ -725,7 +736,6 @@ describe("Thread status, wait, and parent-child delegation", () => {
     const parentAsk = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
       agent: "main",
       prompt: "busy parent turn",
-      async: true,
     });
     const parentId = parentAsk.data.threadId;
     const conn = app.store.createChannelConnection({ platform: "telegram", agentSlug: "main" });
@@ -742,14 +752,12 @@ describe("Thread status, wait, and parent-child delegation", () => {
       agent: "coder",
       parentThreadId: parentId,
       notifyParent: true,
-      async: true,
       prompt: "task 1",
     });
     const c2 = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
       agent: "coder",
       parentThreadId: parentId,
       notifyParent: true,
-      async: true,
       prompt: "task 2",
     });
     await waitUntil(() => turns.length === 3);
@@ -794,7 +802,6 @@ describe("Thread status, wait, and parent-child delegation", () => {
       agent: "coder",
       parentThreadId: parentId,
       notifyParent: true,
-      async: true,
       prompt: "task 3",
     });
     await waitUntil(() => turns.length === 5);
@@ -806,8 +813,8 @@ describe("Thread status, wait, and parent-child delegation", () => {
     expect(c3.data.threadId).toMatch(/^th_/);
   });
 
-  it("supports thread wait consumption, timeout without abort, and stop suppression", async () => {
-    const home = mkdtempSync(join(tmpdir(), "anva-wait-test-"));
+  it("does not wake the parent for opted-out children or children it stops", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-notify-test-"));
     const { harness, turns } = createControlledHarness();
     const app = createAnvaApp({ home, port: 0, harness });
     cleanups.push(async () => {
@@ -821,112 +828,43 @@ describe("Thread status, wait, and parent-child delegation", () => {
     const parent = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
       agent: "main",
       prompt: "init parent",
-      async: true,
     });
     const parentId = parent.data.threadId;
     await waitUntil(() => turns.length === 1);
     turns[0]!.complete("ready");
     await waitUntil(() => app.store.getThread(parentId)?.status === "completed");
 
-    // 1. Spawn two children with notifyParent=true and wait for both -> wait consumes notices so parent is NOT woken
-    const c1 = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
-      agent: "main",
-      parentThreadId: parentId,
-      notifyParent: true,
-      async: true,
-      prompt: "child 1",
-    });
-    const c2 = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
-      agent: "main",
-      parentThreadId: parentId,
-      notifyParent: true,
-      async: true,
-      prompt: "child 2",
-    });
-    await waitUntil(() => turns.length === 3);
-
-    const waitAllPromise = api<{
-      readonly timedOut: boolean;
-      readonly threads: readonly {
-        readonly threadId: string;
-        readonly status: string;
-        readonly reply: string | null;
-      }[];
-    }>(app, "POST", "/v1/threads/wait", {
-      threadIds: [c1.data.threadId, c2.data.threadId],
-      timeoutMs: 2000,
-    });
-
-    // Let the HTTP /v1/threads/wait request reach the daemon before completing children
-    await new Promise((r) => setTimeout(r, 20));
-    turns[1]!.complete("out-1");
-    turns[2]!.complete("out-2");
-
-    const waitAll = await waitAllPromise;
-    expect(waitAll.status).toBe(200);
-    expect(waitAll.data.timedOut).toBe(false);
-    expect(waitAll.data.threads.map((t) => [t.threadId, t.status, t.reply])).toEqual([
-      [c1.data.threadId, "completed", "out-1"],
-      [c2.data.threadId, "completed", "out-2"],
-    ]);
-    await new Promise((r) => setTimeout(r, 30));
-    expect(turns).toHaveLength(3); // Parent was NOT woken twice
-
-    // 2. Timeout returns timedOut: true without aborting child; wait(any: true) returns on first finished
-    const c3 = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
+    const quietChild = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
       agent: "main",
       parentThreadId: parentId,
       notifyParent: false,
-      async: true,
-      prompt: "slow child",
+      prompt: "quiet child",
     });
-    await waitUntil(() => turns.length === 4);
+    await waitUntil(() => turns.length === 2);
+    turns[1]!.complete("quiet result");
+    await waitUntil(() => app.store.getThread(quietChild.data.threadId)?.status === "completed");
 
-    const timedOutWait = await api<{
-      readonly timedOut: boolean;
-      readonly threads: readonly { readonly status: string }[];
-    }>(app, "POST", "/v1/threads/wait", {
-      threadIds: [c3.data.threadId],
-      timeoutMs: 25,
-    });
-    expect(timedOutWait.data.timedOut).toBe(true);
-    expect(timedOutWait.data.threads[0]?.status).toBe("running");
-
-    const anyWait = await api<{
-      readonly timedOut: boolean;
-      readonly threads: readonly { readonly threadId: string; readonly status: string }[];
-    }>(app, "POST", "/v1/threads/wait", {
-      threadIds: [c1.data.threadId, c3.data.threadId],
-      any: true,
-      timeoutMs: 1000,
-    });
-    expect(anyWait.data.timedOut).toBe(false);
-    expect(anyWait.data.threads.map((t) => t.status)).toEqual(["completed", "running"]);
-
-    // Finish c3 cleanly
-    turns[3]!.complete("slow-done");
-    await waitUntil(() => app.store.getThread(c3.data.threadId)?.status === "completed");
-
-    // 3. Parent-initiated stop suppresses parent wakeup and persists aborted status
-    const c4 = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
+    const stoppedChild = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
       agent: "main",
       parentThreadId: parentId,
-      notifyParent: true,
-      async: true,
       prompt: "to be stopped",
     });
-    await waitUntil(() => turns.length === 5);
+    await waitUntil(() => turns.length === 3);
 
     const stopRes = await api<{ readonly stopped: boolean }>(
       app,
       "POST",
-      `/v1/threads/${c4.data.threadId}/stop`,
+      `/v1/threads/${stoppedChild.data.threadId}/stop`,
       { requestedByThreadId: parentId },
     );
     expect(stopRes.status).toBe(200);
     expect(stopRes.data.stopped).toBe(true);
-    await waitUntil(() => app.store.getThread(c4.data.threadId)?.status === "aborted");
-    await new Promise((r) => setTimeout(r, 30));
-    expect(turns).toHaveLength(5); // Parent was NOT woken when parent stopped the child
+    await waitUntil(() => app.store.getThread(stoppedChild.data.threadId)?.status === "aborted");
+    const parentStatus = await api<{ readonly thread: { readonly turnSeq: number } }>(
+      app,
+      "GET",
+      `/v1/threads/${parentId}/status`,
+    );
+    expect(parentStatus.data.thread.turnSeq).toBe(1);
   });
 });

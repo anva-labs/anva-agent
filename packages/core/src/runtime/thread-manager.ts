@@ -33,11 +33,6 @@ interface QueuedTurnEntry {
   readonly notifyParentThreadId: string | null;
 }
 
-interface ThreadWaitListener {
-  onFinished(): void;
-  onError(error: Error): void;
-}
-
 interface ActiveThread {
   readonly threadId: string;
   readonly agentSlug: string;
@@ -78,12 +73,11 @@ export interface AskInput {
 }
 
 export type AskResult =
-  | {
+  | ({
       readonly async: true;
       readonly threadId: string;
-      readonly turnSeq: number;
       readonly accepted: true;
-    }
+    } & ({ readonly queued: true } | { readonly turnSeq: number }))
   | {
       readonly async: false;
       readonly threadId: string;
@@ -117,22 +111,6 @@ export interface ThreadStatusDetail {
     readonly total: number;
     readonly running: number;
   };
-}
-
-export interface ThreadWaitItem {
-  readonly threadId: string;
-  readonly agentSlug: string;
-  readonly harness: string;
-  readonly status: ThreadStatus;
-  readonly turnSeq: number;
-  readonly lastError: string | null;
-  readonly reply: string | null;
-  readonly replyTruncated: boolean;
-}
-
-export interface ThreadWaitResult {
-  readonly timedOut: boolean;
-  readonly threads: readonly ThreadWaitItem[];
 }
 
 export interface ChildCompletionNotice extends ChildCompletionNoticeSummary {
@@ -185,7 +163,6 @@ export class ThreadManager {
   private readonly opening = new Map<string, Promise<ActiveThread>>();
   private readonly pendingParentNotices = new Map<string, ChildCompletionNotice[]>();
   private readonly flushingParents = new Set<string>();
-  private readonly threadWaitListeners = new Map<string, Set<ThreadWaitListener>>();
   private readonly evictTimer: ReturnType<typeof setInterval>;
 
   constructor(options: {
@@ -284,10 +261,11 @@ export class ThreadManager {
         );
       }
       const selectedModel = input.model !== undefined ? input.model : agent.defaultModel;
+      const [firstLine = ""] = input.prompt.trim().split(/\r?\n/, 1);
       thread = this.store.createThread({
         agentSlug: agent.slug,
         parentThreadId: input.parentThreadId ?? null,
-        title: input.prompt.trim().slice(0, 80),
+        title: firstLine.slice(0, 80),
         source: input.source ?? "cli",
         harness: selectedHarness,
         model: selectedModel,
@@ -308,12 +286,12 @@ export class ThreadManager {
     const inputId = randomUUID();
     const wirePrompt = input.deliveryPrompt ?? input.prompt;
     if (input.async) {
-      await this.deliverSerialized(session, wirePrompt, inputId, null, input);
+      const turnSeq = await this.deliverSerialized(session, wirePrompt, inputId, null, input);
       return {
         async: true,
         threadId: thread.id,
-        turnSeq: session.currentTurnSeq,
         accepted: true,
+        ...(turnSeq === null ? { queued: true } : { turnSeq }),
       };
     }
 
@@ -458,142 +436,10 @@ export class ThreadManager {
     };
   }
 
-  async waitThreads(input: {
-    readonly threadIds: readonly string[];
-    readonly any?: boolean;
-    readonly timeoutMs?: number;
-    readonly signal?: AbortSignal;
-  }): Promise<ThreadWaitResult> {
-    const uniqueIds = [...new Set(input.threadIds.map((id) => id.trim()).filter(Boolean))];
-    if (uniqueIds.length === 0) {
-      throw new AnvaError("invalid_request", "Provide at least one thread ID to wait for.", 400);
-    }
-    for (const id of uniqueIds) {
-      if (!this.store.getThread(id)) {
-        throw new AnvaError("thread_not_found", `Thread "${id}" was not found.`, 404);
-      }
-    }
-
-    const isRunning = (id: string): boolean => {
-      const session = this.active.get(id);
-      if (session?.turnInFlight) {
-        return true;
-      }
-      return this.store.getThread(id)?.status === "running";
-    };
-
-    const isSatisfied = (): boolean =>
-      input.any ? uniqueIds.some((id) => !isRunning(id)) : uniqueIds.every((id) => !isRunning(id));
-
-    if (isSatisfied()) {
-      const completedIds = uniqueIds.filter((id) => !isRunning(id));
-      this.consumeBufferedParentNotices(completedIds);
-      return {
-        timedOut: false,
-        threads: this.buildWaitItems(uniqueIds),
-      };
-    }
-
-    if (input.signal?.aborted) {
-      throw new AnvaError("wait_aborted", "Wait request was aborted.", 499);
-    }
-
-    return new Promise<ThreadWaitResult>((resolve, reject) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const registered: Array<{ readonly id: string; readonly listener: ThreadWaitListener }> = [];
-
-      const cleanup = () => {
-        if (timer) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
-        input.signal?.removeEventListener("abort", onAbort);
-        for (const entry of registered) {
-          const set = this.threadWaitListeners.get(entry.id);
-          if (set) {
-            set.delete(entry.listener);
-            if (set.size === 0) {
-              this.threadWaitListeners.delete(entry.id);
-            }
-          }
-        }
-      };
-
-      const finish = (timedOut: boolean) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        cleanup();
-        const completedIds = uniqueIds.filter((id) => !isRunning(id));
-        this.consumeBufferedParentNotices(completedIds);
-        resolve({
-          timedOut,
-          threads: this.buildWaitItems(uniqueIds),
-        });
-      };
-
-      const onAbort = () => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        cleanup();
-        reject(new AnvaError("wait_aborted", "Wait request was aborted.", 499));
-      };
-
-      if (input.signal) {
-        input.signal.addEventListener("abort", onAbort, { once: true });
-      }
-
-      if (input.timeoutMs !== undefined && input.timeoutMs >= 0) {
-        timer = setTimeout(() => {
-          finish(true);
-        }, input.timeoutMs);
-        timer.unref?.();
-      }
-
-      for (const id of uniqueIds) {
-        if (!isRunning(id)) {
-          continue;
-        }
-        const listener: ThreadWaitListener = {
-          onFinished: () => {
-            if (isSatisfied()) {
-              finish(false);
-            }
-          },
-          onError: (error) => {
-            if (settled) {
-              return;
-            }
-            settled = true;
-            cleanup();
-            reject(error);
-          },
-        };
-        let set = this.threadWaitListeners.get(id);
-        if (!set) {
-          set = new Set();
-          this.threadWaitListeners.set(id, set);
-        }
-        set.add(listener);
-        registered.push({ id, listener });
-      }
-    });
-  }
-
   async shutdown(): Promise<void> {
     clearInterval(this.evictTimer);
     this.pendingParentNotices.clear();
     const daemonErr = new AnvaError("daemon_stopped", "Anva daemon is shutting down.", 503);
-    for (const listeners of this.threadWaitListeners.values()) {
-      for (const listener of Array.from(listeners)) {
-        listener.onError(daemonErr);
-      }
-    }
-    this.threadWaitListeners.clear();
 
     const sessions = [...this.active.values()];
     this.active.clear();
@@ -771,7 +617,7 @@ export class ThreadManager {
     inputId: string,
     waiter: TurnWaiter | null,
     { images, deliverWhen, notifyParentThreadId, onDelivered }: AskInput,
-  ): Promise<void> {
+  ): Promise<number | null> {
     const run = session.deliverChain.then(async () => {
       // Pre-arm waiter before awaiting deliver() so fast or microtask turn completions never miss it.
       const preArmed = !session.turnInFlight;
@@ -803,7 +649,6 @@ export class ThreadManager {
               status: "failed",
               lastError: detail,
             });
-            this.notifyThreadWaitListeners(session.threadId);
           }
         }
         throw error;
@@ -813,10 +658,11 @@ export class ThreadManager {
         session.pendingSystemPrompt = null;
       }
 
+      const queued = !preArmed && session.turnInFlight && landed === "queued";
       if (!preArmed) {
         if (!session.turnInFlight) {
           this.beginActiveTurn(session, waiter, notifyParentThreadId);
-        } else if (landed === "queued") {
+        } else if (queued) {
           session.queuedEntries.push({
             waiter,
             notifyParentThreadId: notifyParentThreadId ?? null,
@@ -834,9 +680,14 @@ export class ThreadManager {
           }
         }
       }
+      const turnSeq = queued ? null : session.currentTurnSeq;
       onDelivered?.(landed);
+      return turnSeq;
     });
-    session.deliverChain = run.catch(() => {});
+    session.deliverChain = run.then(
+      () => {},
+      () => {},
+    );
     return run;
   }
 
@@ -922,8 +773,7 @@ export class ThreadManager {
       }
     }
 
-    const consumedByWait = this.notifyThreadWaitListeners(session.threadId);
-    if (notifySpec && !consumedByWait && !(finalStatus === "aborted" && stoppedByParent)) {
+    if (notifySpec && !(finalStatus === "aborted" && stoppedByParent)) {
       const clipped = clipText(turnText, PREVIEW_CHAR_CAP);
       this.enqueueParentNotice({
         parentThreadId: notifySpec.parentThreadId,
@@ -973,8 +823,7 @@ export class ThreadManager {
     }
 
     this.rejectWaiters(session, new AnvaError("runtime_exited", detail, 502));
-    const consumedByWait = this.notifyThreadWaitListeners(session.threadId);
-    if (wasInFlight && notifySpec && !consumedByWait) {
+    if (wasInFlight && notifySpec) {
       const clipped = clipText(session.turnText, PREVIEW_CHAR_CAP);
       this.enqueueParentNotice({
         parentThreadId: notifySpec.parentThreadId,
@@ -1002,53 +851,6 @@ export class ThreadManager {
     ];
     for (const w of all) {
       w.reject(error);
-    }
-  }
-
-  private buildWaitItems(threadIds: readonly string[]): ThreadWaitItem[] {
-    return threadIds.map((id) => {
-      const thread = this.store.getThread(id);
-      if (!thread) {
-        throw new AnvaError("thread_not_found", `Thread "${id}" was not found.`, 404);
-      }
-      const latest = this.store.getLatestAssistantMessage(id);
-      const clipped = latest ? clipText(latest.content, PREVIEW_CHAR_CAP) : null;
-      return {
-        threadId: thread.id,
-        agentSlug: thread.agentSlug,
-        harness: thread.harness,
-        status: thread.status,
-        turnSeq: thread.turnSeq,
-        lastError: thread.lastError,
-        reply: clipped ? clipped.content : null,
-        replyTruncated: clipped ? clipped.truncated : false,
-      };
-    });
-  }
-
-  private notifyThreadWaitListeners(threadId: string): boolean {
-    const listeners = this.threadWaitListeners.get(threadId);
-    if (!listeners || listeners.size === 0) {
-      return false;
-    }
-    for (const listener of Array.from(listeners)) {
-      listener.onFinished();
-    }
-    return true;
-  }
-
-  private consumeBufferedParentNotices(childThreadIds: readonly string[]): void {
-    if (childThreadIds.length === 0 || this.pendingParentNotices.size === 0) {
-      return;
-    }
-    const idSet = new Set(childThreadIds);
-    for (const [parentId, list] of this.pendingParentNotices.entries()) {
-      const remaining = list.filter((item) => !idSet.has(item.childThreadId));
-      if (remaining.length === 0) {
-        this.pendingParentNotices.delete(parentId);
-      } else if (remaining.length !== list.length) {
-        this.pendingParentNotices.set(parentId, remaining);
-      }
     }
   }
 

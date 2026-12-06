@@ -46,13 +46,7 @@ const askSchema = z.object({
   prompt: z.string().min(1),
   harness: z.string().min(1).optional(),
   model: z.string().min(1).nullable().optional(),
-  async: z.boolean().optional(),
-});
-
-const waitThreadsSchema = z.object({
-  threadIds: z.array(z.string().min(1)).min(1),
-  any: z.boolean().optional(),
-  timeoutMs: z.number().int().min(0).max(86_400_000).optional(),
+  wait: z.boolean().optional(),
 });
 
 const stopThreadSchema = z.object({
@@ -260,18 +254,14 @@ export function createApiApp(deps: ApiDeps): Hono {
 
   app.post("/v1/ask", async (c) => {
     const body = parseBody(askSchema, await readJsonBody(c));
-    if (body.notifyParent === true && !body.async) {
-      throw new AnvaError(
-        "invalid_request",
-        "notifyParent can only be used with async: true.",
-        400,
-      );
+    if (body.wait && body.notifyParent === true) {
+      throw new AnvaError("invalid_request", "wait and notifyParent cannot be used together.", 400);
     }
     if (body.notifyParent === true && !body.parentThreadId) {
       throw new AnvaError("invalid_request", "notifyParent requires parentThreadId.", 400);
     }
     const notifyParentThreadId =
-      body.async && body.parentThreadId && body.notifyParent !== false
+      !body.wait && body.parentThreadId && body.notifyParent !== false
         ? body.parentThreadId
         : undefined;
     const result = await deps.threads.ask({
@@ -282,7 +272,7 @@ export function createApiApp(deps: ApiDeps): Hono {
       prompt: body.prompt,
       harness: body.harness,
       model: body.model,
-      async: body.async,
+      async: !body.wait,
       source: "cli",
     });
     return c.json(result);
@@ -330,17 +320,6 @@ export function createApiApp(deps: ApiDeps): Hono {
       limit: Number.isFinite(limit) ? limit : undefined,
     });
     return c.json({ hits });
-  });
-
-  app.post("/v1/threads/wait", async (c) => {
-    const body = parseBody(waitThreadsSchema, await readJsonBody(c));
-    const result = await deps.threads.waitThreads({
-      threadIds: body.threadIds,
-      any: body.any,
-      timeoutMs: body.timeoutMs,
-      signal: c.req.raw.signal,
-    });
-    return c.json(result);
   });
 
   app.get("/v1/threads/:id", (c) => {

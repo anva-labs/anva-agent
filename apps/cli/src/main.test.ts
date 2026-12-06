@@ -12,7 +12,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { runCli } from "./main.ts";
 
-function createMockHarness(): HarnessAdapter {
+function createMockHarness(holdTurns?: Promise<void>): HarnessAdapter {
   let seq = 0;
   return {
     has: (harnessId) => harnessId === "mock",
@@ -43,14 +43,31 @@ function createMockHarness(): HarnessAdapter {
     open: (options: HarnessOpenOptions, callbacks: HarnessSessionCallbacks) => {
       seq += 1;
       const sessionId = options.resume ?? `mock-session-${seq}`;
+      const queued: string[] = [];
+      let running = false;
+      const deliverReply = (text: string) => {
+        callbacks.onTextDelta(`reply:${text}`);
+        callbacks.onTurnEnded({ kind: "completed" });
+      };
       const handle: HarnessSessionHandle = {
         id: sessionId,
         noEnv: false,
         supportsImages: true,
         deliver: (text: string) => {
-          queueMicrotask(() => {
-            callbacks.onTextDelta(`reply:${text}`);
-            callbacks.onTurnEnded({ kind: "completed" });
+          if (running) {
+            queued.push(text);
+            return Promise.resolve("queued");
+          }
+          running = true;
+          queueMicrotask(async () => {
+            if (holdTurns) {
+              await holdTurns;
+            }
+            deliverReply(text);
+            for (const followUp of queued.splice(0)) {
+              deliverReply(followUp);
+            }
+            running = false;
           });
           return Promise.resolve("prompted");
         },
@@ -58,7 +75,7 @@ function createMockHarness(): HarnessAdapter {
         dispose: () => Promise.resolve(),
         contextUsage: () => null,
         activeModel: () => options.model ?? "mock-1",
-        isRunning: () => false,
+        isRunning: () => running,
       };
       return Promise.resolve(handle);
     },
@@ -141,6 +158,9 @@ describe("@anva/cli", () => {
       ["ask", "--thread=", "hello"],
       ["ask", "--agent", " ", "hello"],
       ["ask", "hello", "--thread"],
+      ["ask", "hello", "--wait", "--notify", "--parent", "th_parent"],
+      ["ask", "hello", "--notify"],
+      ["ask", "hello", "--unknown-option"],
     ];
 
     for (const argv of invalidCases) {
@@ -170,7 +190,7 @@ describe("@anva/cli", () => {
         url: request.url,
         body: await request.json(),
       });
-      return Response.json({ async: false, threadId: "th_target", reply: "ok" });
+      return Response.json({ async: true, threadId: "th_target", turnSeq: 2, accepted: true });
     });
 
     try {
@@ -178,15 +198,25 @@ describe("@anva/cli", () => {
         ANVA_API: "http://anva-test.invalid",
         ANVA_TOKEN: "test-only",
         ANVA_AGENT_SLUG: "session-agent",
+        ANVA_THREAD_ID: "th_parent",
       };
-      const result = await runCli(["ask", "--thread=th_target", "--", "--agent"], env);
+      const result = await runCli(
+        ["ask", "--thread=th_target", "--no-notify", "--", "--agent"],
+        env,
+      );
 
       expect(result.exitCode).toBe(0);
+      expect(result.stdout).toBe("Sent to thread th_target (turn #2)");
       expect(requests).toHaveLength(1);
       expect(requests[0]).toEqual({
         method: "POST",
         url: "http://anva-test.invalid/v1/ask",
-        body: { threadId: "th_target", prompt: "--agent" },
+        body: {
+          threadId: "th_target",
+          parentThreadId: "th_parent",
+          notifyParent: false,
+          prompt: "--agent",
+        },
       });
     } finally {
       fetchSpy.mockRestore();
@@ -206,7 +236,7 @@ describe("@anva/cli", () => {
         url: request.url,
         body: await request.json(),
       });
-      return Response.json({ async: false, threadId: "th_new", reply: "ok" });
+      return Response.json({ async: true, threadId: "th_new", turnSeq: 1, accepted: true });
     });
 
     try {
@@ -230,7 +260,42 @@ describe("@anva/cli", () => {
     }
   });
 
-  it("runs agent create, multi-turn ask, thread list/status/wait/search/read, and removes session", async () => {
+  it("acknowledges queued continuations without reporting the active turn number", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-cli-queued-"));
+    const held = Promise.withResolvers<void>();
+    const app = createAnvaApp({ home, port: 0, harness: createMockHarness(held.promise) });
+    await app.start();
+    cleanups.push(async () => {
+      held.resolve();
+      await held.promise;
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+    const env = { ANVA_HOME: home };
+    const createRes = await runCli(
+      ["agent", "create", "coder", "--name", "Coder", "--harness", "mock"],
+      env,
+    );
+    expect(createRes.exitCode, createRes.stderr).toBe(0);
+    const first = await runCli(["ask", "--agent", "coder", "first", "--json"], env);
+    expect(first.exitCode, first.stderr).toBe(0);
+    const { threadId } = JSON.parse(first.stdout) as { readonly threadId: string };
+
+    const queued = await runCli(["ask", "--thread", threadId, "second", "--json"], env);
+    expect(queued.exitCode, queued.stderr).toBe(0);
+    expect(JSON.parse(queued.stdout)).toEqual({
+      async: true,
+      accepted: true,
+      threadId,
+      queued: true,
+    });
+
+    const text = await runCli(["ask", "--thread", threadId, "third"], env);
+    expect(text.exitCode, text.stderr).toBe(0);
+    expect(text.stdout).toBe(`Queued prompt for thread ${threadId}`);
+  });
+
+  it("runs agent create, multi-turn ask, and thread list/status/search/read", async () => {
     const home = mkdtempSync(join(tmpdir(), "anva-cli-e2e-"));
     const app = createAnvaApp({
       home,
@@ -243,15 +308,18 @@ describe("@anva/cli", () => {
       rmSync(home, { recursive: true, force: true });
     });
 
-    const env = { ...process.env, ANVA_HOME: home };
+    const env = { ANVA_HOME: home };
 
     const createRes = await runCli(
       ["agent", "create", "coder", "--name", "Coder", "--harness", "mock", "--json"],
       env,
     );
-    expect(createRes.exitCode).toBe(0);
+    expect(createRes.exitCode, createRes.stderr).toBe(0);
 
-    const ask1 = await runCli(["ask", "--agent", "coder", "记忆中的部署方案是什么", "--json"], env);
+    const ask1 = await runCli(
+      ["ask", "--agent", "coder", "记忆中的部署方案是什么", "--wait", "--json"],
+      env,
+    );
     expect(ask1.exitCode).toBe(0);
     const parsed1 = JSON.parse(ask1.stdout) as {
       readonly threadId: string;
@@ -259,7 +327,10 @@ describe("@anva/cli", () => {
     };
     expect(parsed1.reply).toBe("reply:记忆中的部署方案是什么");
 
-    const ask2 = await runCli(["ask", "--thread", parsed1.threadId, "补充说明", "--json"], env);
+    const ask2 = await runCli(
+      ["ask", "--thread", parsed1.threadId, "补充说明", "--wait", "--json"],
+      env,
+    );
     expect(ask2.exitCode).toBe(0);
     expect((JSON.parse(ask2.stdout) as { readonly threadId: string }).threadId).toBe(
       parsed1.threadId,
@@ -320,19 +391,11 @@ describe("@anva/cli", () => {
     expect(statusData.thread.turnSeq).toBe(2);
     expect(statusData.lastReply?.content).toBe("reply:补充说明");
 
-    // In-session async ask binds parentThreadId, thread list --children shows it, and thread wait retrieves result
-    const childAsk = await runCli(["ask", "--agent", "coder", "--async", "后台子任务", "--json"], {
+    const childAsk = await runCli(["ask", "--agent", "coder", "后台子任务"], {
       ...env,
       ANVA_THREAD_ID: parsed1.threadId,
     });
     expect(childAsk.exitCode).toBe(0);
-    const childParsed = JSON.parse(childAsk.stdout) as {
-      readonly async: true;
-      readonly threadId: string;
-      readonly turnSeq: number;
-    };
-    expect(childParsed.async).toBe(true);
-    expect(childParsed.turnSeq).toBe(1);
 
     const childrenList = await runCli(["thread", "list", "--children", "--json"], {
       ...env,
@@ -342,22 +405,11 @@ describe("@anva/cli", () => {
     const childrenData = JSON.parse(childrenList.stdout) as {
       readonly threads: { readonly id: string; readonly parentThreadId: string | null }[];
     };
-    expect(childrenData.threads.map((t) => t.id)).toEqual([childParsed.threadId]);
+    expect(childrenData.threads).toHaveLength(1);
     expect(childrenData.threads[0]?.parentThreadId).toBe(parsed1.threadId);
-
-    const waitRes = await runCli(["thread", "wait", childParsed.threadId, "--json"], env);
-    expect(waitRes.exitCode).toBe(0);
-    const waitData = JSON.parse(waitRes.stdout) as {
-      readonly timedOut: boolean;
-      readonly threads: {
-        readonly threadId: string;
-        readonly status: string;
-        readonly reply: string;
-      }[];
-    };
-    expect(waitData.timedOut).toBe(false);
-    expect(waitData.threads[0]?.status).toBe("completed");
-    expect(waitData.threads[0]?.reply).toBe("reply:后台子任务");
+    expect(childAsk.stdout).toBe(
+      `Started thread ${childrenData.threads[0]?.id} (turn #1, will notify parent)`,
+    );
   });
 
   it("connects, lists, sends text/file, and disconnects a telegram channel via CLI", async () => {
@@ -412,8 +464,12 @@ describe("@anva/cli", () => {
       rmSync(home, { recursive: true, force: true });
     });
 
-    const env = { ...process.env, ANVA_HOME: home };
-    await runCli(["agent", "create", "coder", "--name", "Coder", "--harness", "mock"], env);
+    const env = { ANVA_HOME: home };
+    const createRes = await runCli(
+      ["agent", "create", "coder", "--name", "Coder", "--harness", "mock"],
+      env,
+    );
+    expect(createRes.exitCode, createRes.stderr).toBe(0);
 
     const connectRes = await runCli(
       ["channel", "connect", "telegram", "--agent", "coder", "--token", "123:abc", "--json"],

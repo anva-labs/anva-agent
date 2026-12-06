@@ -37,17 +37,16 @@ function buildRuntimeBlock(ctx: SystemPromptContext): string {
     `CLI (\`${ctx.cliPath}\`; run \`--help\` for full subcommands such as \`agent\`, \`thread\`, \`harnesses\`):`,
     '- `thread search "<query>" --json` / `thread read <thread_id> --tail 20 [--full]` — search or read thread history',
     "- `thread list [--children]` / `thread status <thread_id>` / `thread stop <thread_id>` — list, inspect progress, or abort threads",
-    "- `thread wait <thread_id...> [--timeout <sec>] [--any]` — wait for threads to finish and retrieve results",
-    '- `ask [--agent <slug> | --thread <id>] "<prompt>" [--harness <h>] [--model <m>] [--async] [--no-notify]` — start, delegate, or continue a thread',
+    '- `ask [--agent <slug> | --thread <id>] "<prompt>" [--harness <h>] [--model <m>] [--wait] [--no-notify]` — start, delegate, or continue a thread. Returns after dispatch and notifies the parent, if set, on completion or failure. Use `--no-notify` to opt out or `--wait` when you need the reply in the same command.',
     '- `channel send --file <path> ["<caption>"]` — send a file or image to the current thread (or pass `<target>`)',
     "- `automation ...` — schedule cron or one-shot tasks (`--help` for options)",
     "- `service restart --delay <seconds>` — schedule a daemon self-restart after code/config changes (1-300s)",
     "",
     "Delegation with threads:",
-    "- Each new thread has independent context (no parent history); write self-contained prompts.",
-    "- Short or parallel tasks: start with `ask ... --async` then collect via `thread wait <id...> --timeout <sec>` (wait consumes the completion notice so you are not woken twice).",
-    "- Long background tasks: start with `ask ... --async` (auto-notifies this thread on completion or failure; pass `--no-notify` to disable), reply to the user, and end your turn instead of blocking on `thread wait`.",
-    "- Parallel threads for the same agent share its working directory; assign non-overlapping paths or separate worktrees when writing files.",
+    "- Each new thread has independent context; give it a self-contained prompt.",
+    "- Use `ask --thread <id>` for the same topic and send only what has changed.",
+    "- Dispatch the work, reply to the user, and end your turn. Completion notifications wake this thread; reply `NO_REPLY` if you are still waiting for sibling results.",
+    "- Parallel threads for the same agent share its working directory; assign one writer per worktree.",
   ];
 
   if (ctx.envNames.length > 0) {

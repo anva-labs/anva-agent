@@ -5,7 +5,6 @@ import {
   type ThreadRuntimeStatus,
   type ThreadSearchHit,
   type ThreadStatusDetail,
-  type ThreadWaitResult,
 } from "@anva/core";
 import { defineCommand } from "citty";
 import {
@@ -307,71 +306,10 @@ const threadStatusCommand = defineCommand({
   },
 });
 
-const threadWaitCommand = defineCommand({
-  meta: {
-    name: "wait",
-    description: "Wait for one or more threads to finish and retrieve their latest results",
-  },
-  args: {
-    timeout: {
-      type: "string",
-      description: "Maximum seconds to wait before returning (does not stop threads)",
-    },
-    any: { type: "boolean", description: "Return as soon as any listed thread finishes" },
-    json: { type: "boolean", description: "Print structured JSON output" },
-  },
-  async run({ args }) {
-    const rt = getCliRuntime();
-    const conn = resolveConnection(rt.env);
-    const threadIds = args._.map((s) => s.trim()).filter(Boolean);
-    if (threadIds.length === 0) {
-      throw new AnvaError(
-        "invalid_args",
-        "Usage: anva thread wait <thread_id...> [--timeout <seconds>] [--any]",
-      );
-    }
-    let timeoutMs: number | undefined;
-    if (args.timeout !== undefined) {
-      const sec = Number(args.timeout);
-      if (!Number.isFinite(sec) || sec < 0) {
-        throw new AnvaError(
-          "invalid_args",
-          `Invalid --timeout "${args.timeout}"; expected a non-negative number of seconds.`,
-        );
-      }
-      timeoutMs = Math.round(sec * 1000);
-    }
-
-    const res = await apiRequest<ThreadWaitResult>(conn, "POST", "/v1/threads/wait", {
-      threadIds,
-      ...(args.any ? { any: true } : {}),
-      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-    });
-
-    const lines: string[] = [];
-    if (res.timedOut) {
-      lines.push("Timed out waiting (threads are still running if marked status=running):");
-    }
-    for (const item of res.threads) {
-      lines.push(
-        `[${item.threadId}] agent=${item.agentSlug} harness=${item.harness} status=${item.status} turn=#${item.turnSeq}`,
-      );
-      if (item.lastError) {
-        lines.push(`error: ${item.lastError}`);
-      }
-      if (item.reply !== null) {
-        lines.push(item.reply);
-      }
-      lines.push("");
-    }
-    emitResult(args.json, res, lines.join("\n").trim());
-  },
-});
-
 export const threadCommand = defineCommand({
   meta: {
     name: "thread",
-    description: "Inspect, search, read, wait, rename, or stop agent threads",
+    description: "Inspect, search, read, rename, or stop agent threads",
   },
   subCommands: {
     list: threadListCommand,
@@ -380,6 +318,5 @@ export const threadCommand = defineCommand({
     read: threadReadCommand,
     search: threadSearchCommand,
     status: threadStatusCommand,
-    wait: threadWaitCommand,
   },
 });
