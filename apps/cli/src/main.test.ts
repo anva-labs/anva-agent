@@ -9,7 +9,7 @@ import {
   type HarnessSessionCallbacks,
   type HarnessSessionHandle,
 } from "@anva/core";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { runCli } from "./main.ts";
 
 function createMockHarness(): HarnessAdapter {
@@ -118,6 +118,118 @@ describe("@anva/cli", () => {
     expect(unsetRes.exitCode).toBe(0);
   });
 
+  it("rejects invalid ask grammar before connecting to the daemon", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-cli-ask-args-"));
+    cleanups.push(async () => {
+      rmSync(home, { recursive: true, force: true });
+    });
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ANVA_HOME: home,
+      ANVA_AGENT_SLUG: "session-agent",
+    };
+    delete env.ANVA_API;
+    delete env.ANVA_TOKEN;
+    delete env.ANVA_THREAD_ID;
+
+    const invalidCases = [
+      ["ask", "coder", "hello"],
+      ["ask", "--thread", "th_1", "hello", "extra"],
+      ["ask", "--agent", "coder", "--thread", "th_1", "hello"],
+      ["ask", "--agent", "--thread", "hello"],
+      ["ask", "--thread", "--agent", "hello"],
+      ["ask", "--thread=", "hello"],
+      ["ask", "--agent", " ", "hello"],
+      ["ask", "hello", "--thread"],
+    ];
+
+    for (const argv of invalidCases) {
+      const result = await runCli(argv, env);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("error: invalid_args");
+    }
+
+    const invalidSlugCases = [["ask", "--agent", "Team Bot", "hello"]];
+    for (const argv of invalidSlugCases) {
+      const result = await runCli(argv, env);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("error: agent_slug_invalid");
+    }
+  });
+
+  it("continues an ask without sending the session agent", async () => {
+    const requests: Array<{
+      readonly method: string;
+      readonly url: string;
+      readonly body: unknown;
+    }> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const request = new Request(input, init);
+      requests.push({
+        method: request.method,
+        url: request.url,
+        body: await request.json(),
+      });
+      return Response.json({ async: false, threadId: "th_target", reply: "ok" });
+    });
+
+    try {
+      const env: NodeJS.ProcessEnv = {
+        ANVA_API: "http://anva-test.invalid",
+        ANVA_TOKEN: "test-only",
+        ANVA_AGENT_SLUG: "session-agent",
+      };
+      const result = await runCli(["ask", "--thread=th_target", "--", "--agent"], env);
+
+      expect(result.exitCode).toBe(0);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toEqual({
+        method: "POST",
+        url: "http://anva-test.invalid/v1/ask",
+        body: { threadId: "th_target", prompt: "--agent" },
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("uses the session agent for a new ask without explicit agent", async () => {
+    const requests: Array<{
+      readonly method: string;
+      readonly url: string;
+      readonly body: unknown;
+    }> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const request = new Request(input, init);
+      requests.push({
+        method: request.method,
+        url: request.url,
+        body: await request.json(),
+      });
+      return Response.json({ async: false, threadId: "th_new", reply: "ok" });
+    });
+
+    try {
+      const env: NodeJS.ProcessEnv = {
+        ANVA_API: "http://anva-test.invalid",
+        ANVA_TOKEN: "test-only",
+        ANVA_AGENT_SLUG: "session-agent",
+      };
+      const result = await runCli(["ask", "hello"], env);
+
+      expect(result.exitCode).toBe(0);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "http://anva-test.invalid/v1/ask",
+          body: { agent: "session-agent", prompt: "hello" },
+        },
+      ]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   it("runs agent create, multi-turn ask, thread list/status/wait/search/read, and removes session", async () => {
     const home = mkdtempSync(join(tmpdir(), "anva-cli-e2e-"));
     const app = createAnvaApp({
@@ -139,7 +251,7 @@ describe("@anva/cli", () => {
     );
     expect(createRes.exitCode).toBe(0);
 
-    const ask1 = await runCli(["ask", "coder", "记忆中的部署方案是什么", "--json"], env);
+    const ask1 = await runCli(["ask", "--agent", "coder", "记忆中的部署方案是什么", "--json"], env);
     expect(ask1.exitCode).toBe(0);
     const parsed1 = JSON.parse(ask1.stdout) as {
       readonly threadId: string;
@@ -209,7 +321,7 @@ describe("@anva/cli", () => {
     expect(statusData.lastReply?.content).toBe("reply:补充说明");
 
     // In-session async ask binds parentThreadId, thread list --children shows it, and thread wait retrieves result
-    const childAsk = await runCli(["ask", "coder", "--async", "后台子任务", "--json"], {
+    const childAsk = await runCli(["ask", "--agent", "coder", "--async", "后台子任务", "--json"], {
       ...env,
       ANVA_THREAD_ID: parsed1.threadId,
     });

@@ -32,7 +32,7 @@ Install and start the background service (`launchd` on macOS, `systemd --user` o
 anva service install
 anva harnesses
 anva agent create main --name "Main" --harness <harness-id>
-anva ask main "Hello! What can you help me with?"
+anva ask --agent main "Hello! What can you help me with?"
 ```
 
 > Prefer not to install a background service yet? Run `anva start` in a separate terminal instead.

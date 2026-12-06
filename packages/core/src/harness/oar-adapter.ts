@@ -316,7 +316,7 @@ export function createOarHarnessAdapter(
           const detail = error instanceof Error ? error.message : String(error);
           throw new AnvaError(
             "session_resume_failed",
-            `Failed to resume native session "${options.resume}" (${detail}). Start a new thread with "anva ask <agent> ...".`,
+            `Failed to resume native session "${options.resume}" (${detail}). Start a new thread with "anva ask --agent <slug> ...".`,
             409,
           );
         }

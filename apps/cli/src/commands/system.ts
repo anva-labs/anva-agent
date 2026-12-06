@@ -1,6 +1,12 @@
 import { resolve } from "node:path";
 import { createChannelRouter } from "@anva/channels";
-import { AnvaError, type AskResult, createAnvaApp, type HarnessStatus } from "@anva/core";
+import {
+  AnvaError,
+  type AskResult,
+  createAnvaApp,
+  type HarnessStatus,
+  validateSlug,
+} from "@anva/core";
 import { defineCommand } from "citty";
 import { apiRequest, emitResult, getCliRuntime, resolveConnection } from "../context.ts";
 
@@ -79,7 +85,8 @@ export const askCommand = defineCommand({
     description: "Send a prompt to an agent or continue an existing thread",
   },
   args: {
-    agent: { type: "string", description: "Agent slug (or pass as first positional)" },
+    prompt: { type: "positional", description: "Complete prompt", required: true },
+    agent: { type: "string", description: "Agent slug when starting a new thread" },
     thread: { type: "string", description: "Existing thread ID to continue" },
     parent: {
       type: "string",
@@ -97,31 +104,44 @@ export const askCommand = defineCommand({
   },
   async run({ args }) {
     const rt = getCliRuntime();
-    const conn = resolveConnection(rt.env);
-    const positionals = args._;
-    let agentSlug = args.agent?.trim();
-    let prompt: string | undefined;
+    const usage =
+      'Usage: anva ask [--agent <slug> | --thread <id>] "<prompt>" [--harness <h>] [--model <m>] [--async] [--no-notify]';
 
-    if (args.thread) {
-      prompt = positionals.join(" ").trim();
-    } else if (positionals.length >= 2) {
-      agentSlug = positionals[0];
-      prompt = positionals.slice(1).join(" ").trim();
-    } else if (positionals.length === 1) {
-      agentSlug = agentSlug || rt.env.ANVA_AGENT_SLUG?.trim();
-      prompt = positionals[0]?.trim();
+    if (args.agent !== undefined) {
+      if (!args.agent.trim() || args.agent.trimStart().startsWith("-")) {
+        throw new AnvaError("invalid_args", "--agent requires a non-empty agent slug.");
+      }
+      validateSlug(args.agent.trim());
     }
-
-    if (!prompt) {
+    if (
+      args.thread !== undefined &&
+      (!args.thread.trim() || args.thread.trimStart().startsWith("-"))
+    ) {
+      throw new AnvaError("invalid_args", "--thread requires a non-empty thread ID.");
+    }
+    if (args.agent !== undefined && args.thread !== undefined) {
       throw new AnvaError(
         "invalid_args",
-        'Usage: anva ask [<agent>] "<prompt>" [--thread <id>] [--harness <h>] [--model <m>] [--async] [--no-notify]',
+        "--agent and --thread cannot be used together. Use --agent <slug> to start a new thread or --thread <id> to continue an existing one.",
       );
     }
-    if (!args.thread && !agentSlug) {
+    const threadId = args.thread;
+
+    const positionals = args._;
+    if (positionals.length !== 1) {
+      throw new AnvaError("invalid_args", usage);
+    }
+    const prompt = args.prompt.trim();
+    if (!prompt) {
+      throw new AnvaError("invalid_args", usage);
+    }
+
+    const agentSlug =
+      threadId === undefined ? (args.agent?.trim() ?? rt.env.ANVA_AGENT_SLUG?.trim()) : undefined;
+    if (threadId === undefined && !agentSlug) {
       throw new AnvaError(
         "agent_required",
-        'Specify an agent slug or --thread <id>: anva ask <agent> "<prompt>"',
+        'Specify --agent <slug> for a new thread or --thread <id> to continue one: anva ask --agent <slug> "<prompt>"',
       );
     }
 
@@ -129,8 +149,8 @@ export const askCommand = defineCommand({
     const envParent = rt.env.ANVA_THREAD_ID?.trim();
     const parentThreadId =
       explicitParent ||
-      (args.thread
-        ? envParent && envParent !== args.thread
+      (threadId !== undefined
+        ? envParent && envParent !== threadId
           ? envParent
           : undefined
         : envParent) ||
@@ -147,10 +167,11 @@ export const askCommand = defineCommand({
     }
 
     const notifyParent = Boolean(args.async && parentThreadId && args.notify !== false);
+    const conn = resolveConnection(rt.env);
 
     const res = await apiRequest<AskResult>(conn, "POST", "/v1/ask", {
       ...(agentSlug ? { agent: agentSlug } : {}),
-      ...(args.thread ? { threadId: args.thread } : {}),
+      ...(threadId !== undefined ? { threadId } : {}),
       ...(parentThreadId ? { parentThreadId } : {}),
       ...(args.async ? { notifyParent } : {}),
       prompt,
