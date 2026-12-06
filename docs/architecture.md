@@ -130,7 +130,7 @@ Full SQL definitions live in [packages/core/src/store/schema.ts](../packages/cor
 
 ### Threads and native sessions
 
-- **Direct replies**: Agents respond with plain assistant text; `ThreadManager` stores the reply in `messages` and returns it directly to `anva ask` or the originating channel adapter.
+- **Direct replies**: `ThreadManager` keeps the full assistant text in thread history. Direct replies to `anva ask` and user-facing delivery use the text after the last tool call (or the whole turn when no tools were used); child completion notifications use full-turn output as evidence for the parent agent.
 - **Immutable harness**: `threads.harness` is locked at thread creation (defaulting to `agents.default_harness` unless `--harness` or `/new <harness>` is specified). Switching models via `/model` or `anva ask --model` is validated against the thread's current harness, updates `threads.model`, closes the active handle, and resumes the existing `native_session_id`. Switching harnesses requires creating a new thread.
 - **Prompt cache preservation**: `PERSONA.md` and `MEMORY.md` are read once when opening or resuming a harness session rather than mutated on every turn.
 - **Active pool, live `steer`, and idle eviction**: `ThreadManager` holds active session handles in memory. New input arriving during an active turn calls `deliver(..., { when: "now" })`. OAR steers the active turn when the session supports it and queues the input for a new turn otherwise. Idle sessions with no in-flight turn are disposed after `ANVA_IDLE_TTL_MS` (default 15 minutes) and rehydrated on demand via `native_session_id` resume. Resume, auth, quota, and process errors propagate explicitly (`Fail-Fast`).
