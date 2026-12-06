@@ -12,7 +12,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { runCli } from "./main.ts";
 
-function createMockHarness(): HarnessAdapter {
+function createMockHarness(holdTurns?: Promise<void>): HarnessAdapter {
   let seq = 0;
   return {
     has: (harnessId) => harnessId === "mock",
@@ -43,14 +43,31 @@ function createMockHarness(): HarnessAdapter {
     open: (options: HarnessOpenOptions, callbacks: HarnessSessionCallbacks) => {
       seq += 1;
       const sessionId = options.resume ?? `mock-session-${seq}`;
+      const queued: string[] = [];
+      let running = false;
+      const deliverReply = (text: string) => {
+        callbacks.onTextDelta(`reply:${text}`);
+        callbacks.onTurnEnded({ kind: "completed" });
+      };
       const handle: HarnessSessionHandle = {
         id: sessionId,
         noEnv: false,
         supportsImages: true,
         deliver: (text: string) => {
-          queueMicrotask(() => {
-            callbacks.onTextDelta(`reply:${text}`);
-            callbacks.onTurnEnded({ kind: "completed" });
+          if (running) {
+            queued.push(text);
+            return Promise.resolve("queued");
+          }
+          running = true;
+          queueMicrotask(async () => {
+            if (holdTurns) {
+              await holdTurns;
+            }
+            deliverReply(text);
+            for (const followUp of queued.splice(0)) {
+              deliverReply(followUp);
+            }
+            running = false;
           });
           return Promise.resolve("prompted");
         },
@@ -58,7 +75,7 @@ function createMockHarness(): HarnessAdapter {
         dispose: () => Promise.resolve(),
         contextUsage: () => null,
         activeModel: () => options.model ?? "mock-1",
-        isRunning: () => false,
+        isRunning: () => running,
       };
       return Promise.resolve(handle);
     },
@@ -241,6 +258,41 @@ describe("@anva/cli", () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it("acknowledges queued continuations without reporting the active turn number", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-cli-queued-"));
+    const held = Promise.withResolvers<void>();
+    const app = createAnvaApp({ home, port: 0, harness: createMockHarness(held.promise) });
+    await app.start();
+    cleanups.push(async () => {
+      held.resolve();
+      await held.promise;
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+    const env = { ANVA_HOME: home };
+    const createRes = await runCli(
+      ["agent", "create", "coder", "--name", "Coder", "--harness", "mock"],
+      env,
+    );
+    expect(createRes.exitCode, createRes.stderr).toBe(0);
+    const first = await runCli(["ask", "--agent", "coder", "first", "--json"], env);
+    expect(first.exitCode, first.stderr).toBe(0);
+    const { threadId } = JSON.parse(first.stdout) as { readonly threadId: string };
+
+    const queued = await runCli(["ask", "--thread", threadId, "second", "--json"], env);
+    expect(queued.exitCode, queued.stderr).toBe(0);
+    expect(JSON.parse(queued.stdout)).toEqual({
+      async: true,
+      accepted: true,
+      threadId,
+      queued: true,
+    });
+
+    const text = await runCli(["ask", "--thread", threadId, "third"], env);
+    expect(text.exitCode, text.stderr).toBe(0);
+    expect(text.stdout).toBe(`Queued prompt for thread ${threadId}`);
   });
 
   it("runs agent create, multi-turn ask, and thread list/status/search/read", async () => {

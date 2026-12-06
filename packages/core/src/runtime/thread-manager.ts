@@ -73,12 +73,11 @@ export interface AskInput {
 }
 
 export type AskResult =
-  | {
+  | ({
       readonly async: true;
       readonly threadId: string;
-      readonly turnSeq: number;
       readonly accepted: true;
-    }
+    } & ({ readonly queued: true } | { readonly turnSeq: number }))
   | {
       readonly async: false;
       readonly threadId: string;
@@ -287,12 +286,12 @@ export class ThreadManager {
     const inputId = randomUUID();
     const wirePrompt = input.deliveryPrompt ?? input.prompt;
     if (input.async) {
-      await this.deliverSerialized(session, wirePrompt, inputId, null, input);
+      const turnSeq = await this.deliverSerialized(session, wirePrompt, inputId, null, input);
       return {
         async: true,
         threadId: thread.id,
-        turnSeq: session.currentTurnSeq,
         accepted: true,
+        ...(turnSeq === null ? { queued: true } : { turnSeq }),
       };
     }
 
@@ -618,7 +617,7 @@ export class ThreadManager {
     inputId: string,
     waiter: TurnWaiter | null,
     { images, deliverWhen, notifyParentThreadId, onDelivered }: AskInput,
-  ): Promise<void> {
+  ): Promise<number | null> {
     const run = session.deliverChain.then(async () => {
       // Pre-arm waiter before awaiting deliver() so fast or microtask turn completions never miss it.
       const preArmed = !session.turnInFlight;
@@ -659,10 +658,11 @@ export class ThreadManager {
         session.pendingSystemPrompt = null;
       }
 
+      const queued = !preArmed && session.turnInFlight && landed === "queued";
       if (!preArmed) {
         if (!session.turnInFlight) {
           this.beginActiveTurn(session, waiter, notifyParentThreadId);
-        } else if (landed === "queued") {
+        } else if (queued) {
           session.queuedEntries.push({
             waiter,
             notifyParentThreadId: notifyParentThreadId ?? null,
@@ -680,9 +680,14 @@ export class ThreadManager {
           }
         }
       }
+      const turnSeq = queued ? null : session.currentTurnSeq;
       onDelivered?.(landed);
+      return turnSeq;
     });
-    session.deliverChain = run.catch(() => {});
+    session.deliverChain = run.then(
+      () => {},
+      () => {},
+    );
     return run;
   }
 

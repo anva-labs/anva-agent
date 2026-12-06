@@ -95,7 +95,7 @@ anva ask --thread <thread_id> "Now check the latest commit message."
 anva ask --agent main "Run quick checks and print the results." --wait
 ```
 
-`anva ask` returns the thread ID after dispatch by default. Inside an agent session, the current thread becomes the parent and is notified when the dispatched turn finishes. Use `--no-notify` to opt out, or `--wait` to return the reply directly instead.
+`anva ask` returns the thread ID after dispatch by default. Inside an agent session, a new thread records the current thread as its parent. Continuing an existing thread keeps its stored parent unchanged. By default, the calling thread receives the dispatched turn's completion notice in either case, except when it continues itself. Use `--no-notify` to opt out, or `--wait` to return the reply directly instead.
 
 You can also override the backend for a new thread with `--harness <id>`, or switch models within an existing thread using `--model <model>`.
 

@@ -192,11 +192,13 @@ export const askCommand = defineCommand({
     if (res.async) {
       const action = threadId === undefined ? "Started thread" : "Sent to thread";
       const notifyParent = parentThreadId && args.notify !== false;
-      emitResult(
-        args.json,
-        res,
-        `${action} ${res.threadId} (turn #${res.turnSeq}${notifyParent ? ", will notify parent" : ""})`,
-      );
+      const status =
+        "queued" in res ? `Queued prompt for thread ${res.threadId}` : `${action} ${res.threadId}`;
+      const details = "turnSeq" in res ? [`turn #${res.turnSeq}`] : [];
+      if (notifyParent) {
+        details.push("will notify parent");
+      }
+      emitResult(args.json, res, details.length > 0 ? `${status} (${details.join(", ")})` : status);
       return;
     }
     emitResult(args.json, res, `[thread=${res.threadId}]\n${res.reply}`);
