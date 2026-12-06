@@ -243,6 +243,77 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
     expect(steeredRes.data.reply).toBe("done:extra-hint");
   });
 
+  it("queues automation after a busy turn and prompts directly when idle", async () => {
+    const userTurn = Promise.withResolvers<void>();
+    const automationTurn = Promise.withResolvers<void>();
+    const { app } = setupApp({
+      onTurn: async (turn) => {
+        if (turn.input === "user-task") {
+          await userTurn.promise;
+          turn.say(`user-reply:${turn.steered.join("+")}`);
+        } else {
+          await automationTurn.promise;
+          turn.say(`automation-reply:${turn.input}`);
+        }
+      },
+    });
+    await app.start();
+    await api(app, "POST", "/v1/agents", { slug: "coder", name: "Coder", harness: "alpha" });
+
+    const first = await api<{ readonly threadId: string; readonly turnSeq: number }>(
+      app,
+      "POST",
+      "/v1/ask",
+      { agent: "coder", prompt: "user-task", async: true },
+    );
+    expect(first.status).toBe(200);
+    const { threadId, turnSeq } = first.data;
+    const automation = app.automations.create({
+      agentSlug: "coder",
+      name: "Background check",
+      triggerType: "cron",
+      cronExpr: "0 9 * * *",
+      enabled: false,
+      targetThreadId: threadId,
+      prompt: "scheduled-task",
+    });
+
+    const replies = () =>
+      app.store
+        .listMessages(threadId)
+        .filter((msg) => msg.role === "assistant")
+        .map((msg) => msg.content);
+    const busyRun = app.automations.test(automation.id);
+    try {
+      // This input is delivered after the automation while the first turn is still held open.
+      const followUp = await api<{ readonly turnSeq: number }>(app, "POST", "/v1/ask", {
+        threadId,
+        prompt: "user-hint",
+        async: true,
+      });
+      expect(followUp.status).toBe(200);
+      expect(followUp.data.turnSeq).toBe(turnSeq);
+
+      userTurn.resolve();
+      await waitUntil(() => replies().length === 1);
+      expect(replies()).toEqual(["user-reply:user-hint"]);
+      expect(app.store.getThread(threadId)?.turnSeq).toBe(turnSeq + 1);
+      expect(app.automations.runs(automation.id)[0]?.status).toBe("running_agent");
+    } finally {
+      userTurn.resolve();
+      automationTurn.resolve();
+    }
+    expect(await busyRun).toMatchObject({ status: "succeeded", threadId });
+    expect(replies()).toEqual(["user-reply:user-hint", "automation-reply:scheduled-task"]);
+
+    expect(await app.automations.test(automation.id)).toMatchObject({
+      status: "succeeded",
+      threadId,
+    });
+    expect(app.store.getThread(threadId)?.turnSeq).toBe(turnSeq + 2);
+    expect(replies().at(-1)).toBe("automation-reply:scheduled-task");
+  });
+
   it("enforces immutable thread harness, validates /model against current harness, and fails fast on resume error", async () => {
     const failResumeOn = new Set<string>();
     const { app } = setupApp({ failResumeOn });

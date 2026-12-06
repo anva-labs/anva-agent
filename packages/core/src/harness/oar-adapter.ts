@@ -1,5 +1,6 @@
 import {
   defaultRuntimes,
+  type DeliverWhen,
   type Event,
   type FailureClass,
   type Runtime,
@@ -73,6 +74,7 @@ export interface HarnessSessionCallbacks {
   onExited(reason?: string): void;
 }
 
+export type HarnessDeliverWhen = Extract<DeliverWhen, "now" | "after_turn">;
 export type HarnessDeliverLanded = "prompted" | "steered" | "queued";
 
 export interface HarnessContextUsage {
@@ -95,6 +97,7 @@ export interface HarnessSessionHandle {
     text: string,
     inputId: string,
     images?: readonly HarnessInputImage[],
+    deliverWhen?: HarnessDeliverWhen,
   ): Promise<HarnessDeliverLanded>;
   abort(): Promise<void>;
   dispose(): Promise<void>;
@@ -362,11 +365,12 @@ export function createOarHarnessAdapter(
           text: string,
           inputId: string,
           images?: readonly HarnessInputImage[],
+          deliverWhen: HarnessDeliverWhen = "now",
         ): Promise<HarnessDeliverLanded> {
           const attachImages =
             session.capabilities.images && images && images.length > 0 ? images : undefined;
           const res = await session.deliver(text, {
-            when: "now",
+            when: deliverWhen,
             inputId,
             ...(attachImages ? { images: attachImages } : {}),
           });
