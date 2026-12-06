@@ -103,7 +103,7 @@ Scripts run in an isolated process group and terminate cleanly along with any ch
 
 - **Fixed `skip` overlap policy**: If a prior run for the same automation is still active, the scheduled tick is recorded as `skipped` instead of queuing concurrent runs.
 - **Delivery targets (`--deliver`)**: Accepts `th_xxx`, `<chatId>[:<topicId>]`, or `none`. When created from inside an active session (`ANVA_THREAD_ID` set), `--deliver` defaults to that originating thread; outside a session it defaults to no channel delivery.
-- **Silent suppression (`NO_REPLY`)**: In prompt-driven automations, if the agent determines there is nothing actionable to report, replying with the exact string `NO_REPLY` suppresses channel delivery while still recording the run as `succeeded`.
+- **Silent suppression (`NO_REPLY`)**: In prompt-driven automations, if the agent determines there is nothing actionable to report, replying with the exact string `NO_REPLY` as its final reply (the text after the last tool call) suppresses channel delivery while still recording the run as `succeeded`.
 
 ### Examples
 
