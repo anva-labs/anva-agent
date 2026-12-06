@@ -38,7 +38,7 @@ function buildRuntimeBlock(ctx: SystemPromptContext): string {
     '- `thread search "<query>" --json` / `thread read <thread_id> --tail 20 [--full]` — search or read thread history',
     "- `thread list [--children]` / `thread status <thread_id>` / `thread stop <thread_id>` — list, inspect progress, or abort threads",
     "- `thread wait <thread_id...> [--timeout <sec>] [--any]` — wait for threads to finish and retrieve results",
-    '- `ask [<agent>] "<prompt>" [--harness <h>] [--model <m>] [--async] [--no-notify] [--thread <id>]` — start, delegate, or continue a thread',
+    '- `ask [--agent <slug> | --thread <id>] "<prompt>" [--harness <h>] [--model <m>] [--async] [--no-notify]` — start, delegate, or continue a thread',
     '- `channel send --file <path> ["<caption>"]` — send a file or image to the current thread (or pass `<target>`)',
     "- `automation ...` — schedule cron or one-shot tasks (`--help` for options)",
     "- `service restart --delay <seconds>` — schedule a daemon self-restart after code/config changes (1-300s)",

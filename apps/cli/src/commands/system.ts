@@ -79,7 +79,8 @@ export const askCommand = defineCommand({
     description: "Send a prompt to an agent or continue an existing thread",
   },
   args: {
-    agent: { type: "string", description: "Agent slug (or pass as first positional)" },
+    prompt: { type: "positional", description: "Complete prompt", required: true },
+    agent: { type: "string", description: "Agent slug when starting a new thread" },
     thread: { type: "string", description: "Existing thread ID to continue" },
     parent: {
       type: "string",
@@ -97,31 +98,32 @@ export const askCommand = defineCommand({
   },
   async run({ args }) {
     const rt = getCliRuntime();
-    const conn = resolveConnection(rt.env);
-    const positionals = args._;
-    let agentSlug = args.agent?.trim();
-    let prompt: string | undefined;
+    const usage =
+      'Usage: anva ask [--agent <slug> | --thread <id>] "<prompt>" [--harness <h>] [--model <m>] [--async] [--no-notify]';
 
-    if (args.thread) {
-      prompt = positionals.join(" ").trim();
-    } else if (positionals.length >= 2) {
-      agentSlug = positionals[0];
-      prompt = positionals.slice(1).join(" ").trim();
-    } else if (positionals.length === 1) {
-      agentSlug = agentSlug || rt.env.ANVA_AGENT_SLUG?.trim();
-      prompt = positionals[0]?.trim();
-    }
-
-    if (!prompt) {
+    if (args.agent !== undefined && args.thread !== undefined) {
       throw new AnvaError(
         "invalid_args",
-        'Usage: anva ask [<agent>] "<prompt>" [--thread <id>] [--harness <h>] [--model <m>] [--async] [--no-notify]',
+        "--agent and --thread cannot be used together. Use --agent <slug> to start a new thread or --thread <id> to continue an existing one.",
       );
     }
+
+    const positionals = args._;
+    if (positionals.length !== 1) {
+      throw new AnvaError("invalid_args", usage);
+    }
+    const prompt = args.prompt.trim();
+    if (!prompt) {
+      throw new AnvaError("invalid_args", usage);
+    }
+
+    const agentSlug = args.thread
+      ? undefined
+      : args.agent?.trim() || rt.env.ANVA_AGENT_SLUG?.trim();
     if (!args.thread && !agentSlug) {
       throw new AnvaError(
         "agent_required",
-        'Specify an agent slug or --thread <id>: anva ask <agent> "<prompt>"',
+        'Specify --agent <slug> for a new thread or --thread <id> to continue one: anva ask --agent <slug> "<prompt>"',
       );
     }
 
@@ -147,6 +149,7 @@ export const askCommand = defineCommand({
     }
 
     const notifyParent = Boolean(args.async && parentThreadId && args.notify !== false);
+    const conn = resolveConnection(rt.env);
 
     const res = await apiRequest<AskResult>(conn, "POST", "/v1/ask", {
       ...(agentSlug ? { agent: agentSlug } : {}),

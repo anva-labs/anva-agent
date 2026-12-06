@@ -118,6 +118,30 @@ describe("@anva/cli", () => {
     expect(unsetRes.exitCode).toBe(0);
   });
 
+  it("rejects invalid ask grammar before connecting to the daemon", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-cli-ask-args-"));
+    cleanups.push(async () => {
+      rmSync(home, { recursive: true, force: true });
+    });
+    const env: NodeJS.ProcessEnv = { ...process.env, ANVA_HOME: home };
+    delete env.ANVA_API;
+    delete env.ANVA_TOKEN;
+    delete env.ANVA_AGENT_SLUG;
+    delete env.ANVA_THREAD_ID;
+
+    const invalidCases = [
+      ["ask", "coder", "hello"],
+      ["ask", "--thread", "th_1", "hello", "extra"],
+      ["ask", "--agent", "coder", "--thread", "th_1", "hello"],
+    ];
+
+    for (const argv of invalidCases) {
+      const result = await runCli(argv, env);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("error: invalid_args");
+    }
+  });
+
   it("runs agent create, multi-turn ask, thread list/status/wait/search/read, and removes session", async () => {
     const home = mkdtempSync(join(tmpdir(), "anva-cli-e2e-"));
     const app = createAnvaApp({
@@ -139,7 +163,7 @@ describe("@anva/cli", () => {
     );
     expect(createRes.exitCode).toBe(0);
 
-    const ask1 = await runCli(["ask", "coder", "记忆中的部署方案是什么", "--json"], env);
+    const ask1 = await runCli(["ask", "--agent", "coder", "记忆中的部署方案是什么", "--json"], env);
     expect(ask1.exitCode).toBe(0);
     const parsed1 = JSON.parse(ask1.stdout) as {
       readonly threadId: string;
@@ -209,7 +233,7 @@ describe("@anva/cli", () => {
     expect(statusData.lastReply?.content).toBe("reply:补充说明");
 
     // In-session async ask binds parentThreadId, thread list --children shows it, and thread wait retrieves result
-    const childAsk = await runCli(["ask", "coder", "--async", "后台子任务", "--json"], {
+    const childAsk = await runCli(["ask", "--agent", "coder", "--async", "后台子任务", "--json"], {
       ...env,
       ANVA_THREAD_ID: parsed1.threadId,
     });
