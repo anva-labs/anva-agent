@@ -11,8 +11,6 @@ export interface InboundAttachment {
 
 export interface InboundReplyContext {
   readonly quote?: string;
-  readonly kind?: "reply" | "external reply";
-  readonly source?: string;
   readonly text?: string;
   readonly media?: readonly string[];
 }

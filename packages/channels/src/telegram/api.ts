@@ -17,7 +17,6 @@ export interface TelegramChat {
   readonly type: "private" | "group" | "supergroup" | "channel";
   readonly username?: string;
   readonly first_name?: string;
-  readonly title?: string;
 }
 
 export interface TelegramPhotoSize {
@@ -41,24 +40,7 @@ export interface TelegramMediaItem {
   readonly file_size?: number;
 }
 
-export type TelegramMessageOrigin =
-  | { readonly type: "user"; readonly sender_user: TelegramUser }
-  | { readonly type: "hidden_user"; readonly sender_user_name: string }
-  | { readonly type: "chat"; readonly sender_chat: TelegramChat }
-  | { readonly type: "channel"; readonly chat: TelegramChat };
-
-interface TelegramMediaFields {
-  readonly photo?: readonly TelegramPhotoSize[];
-  readonly document?: TelegramDocument;
-  readonly audio?: TelegramMediaItem;
-  readonly voice?: TelegramMediaItem;
-  readonly video?: TelegramMediaItem;
-  readonly animation?: TelegramMediaItem;
-  readonly sticker?: TelegramMediaItem;
-  readonly video_note?: TelegramMediaItem;
-}
-
-export interface TelegramMessage extends TelegramMediaFields {
+export interface TelegramMessage {
   readonly message_id: number;
   readonly message_thread_id?: number;
   readonly from?: TelegramUser;
@@ -66,14 +48,14 @@ export interface TelegramMessage extends TelegramMediaFields {
   readonly date: number;
   readonly text?: string;
   readonly caption?: string;
-  readonly sender_chat?: TelegramChat;
-  readonly forward_origin?: TelegramMessageOrigin;
+  readonly photo?: readonly TelegramPhotoSize[];
+  readonly document?: TelegramDocument;
+  readonly audio?: TelegramMediaItem;
+  readonly voice?: TelegramMediaItem;
+  readonly video?: TelegramMediaItem;
   readonly reply_to_message?: TelegramMessage;
-  readonly external_reply?: TelegramMediaFields & {
-    readonly origin: TelegramMessageOrigin;
-    readonly chat?: TelegramChat;
-  };
-  readonly quote?: { readonly text: string };
+  readonly quote?: { readonly text?: string; readonly rich_texts?: readonly unknown[] };
+  readonly rich_message?: { readonly blocks?: readonly unknown[] };
   readonly forum_topic_created?: object;
   readonly forum_topic_edited?: object;
   readonly forum_topic_closed?: object;
