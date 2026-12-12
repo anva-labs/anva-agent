@@ -8,19 +8,80 @@ import {
   resolveConnection,
 } from "../context.ts";
 
-function parseRunAt(raw: string): number {
+function timeZoneOffsetMs(timeZone: string, utcMs: number): number {
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  const parts: Record<string, string> = {};
+  for (const part of dtf.formatToParts(new Date(utcMs))) {
+    if (part.type !== "literal") {
+      parts[part.type] = part.value;
+    }
+  }
+  const wallAsUtc = Date.UTC(
+    Number(parts.year),
+    Number(parts.month) - 1,
+    Number(parts.day),
+    Number(parts.hour),
+    Number(parts.minute),
+    Number(parts.second),
+  );
+  return wallAsUtc - utcMs;
+}
+
+function assertValidTimeZone(timeZone: string): void {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone });
+  } catch {
+    throw new AnvaError("invalid_args", `Invalid --timezone value "${timeZone}".`);
+  }
+}
+
+export function parseRunAt(raw: string, timeZone?: string): number {
   const num = Number(raw);
   if (Number.isFinite(num) && num > 0) {
     return Math.trunc(num);
   }
-  const parsed = Date.parse(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    throw new AnvaError(
+  const invalid = () =>
+    new AnvaError(
       "invalid_args",
       `Invalid --once value "${raw}". Pass an ISO timestamp or epoch milliseconds.`,
     );
+  const trimmed = raw.trim();
+  const hasTimePart = trimmed.includes("T");
+  const hasExplicitZone =
+    hasTimePart && /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(trimmed.slice(trimmed.indexOf("T") + 1));
+  if (hasExplicitZone) {
+    const parsed = Date.parse(trimmed);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      throw invalid();
+    }
+    return parsed;
   }
-  return parsed;
+  // Naive ISO timestamp without an explicit zone: interpret it in --timezone
+  // (default UTC) instead of the ES spec's UTC fallback for mixed-format strings.
+  const zone = timeZone?.trim() || "UTC";
+  assertValidTimeZone(zone);
+  const normalized = hasTimePart ? trimmed : `${trimmed}T00:00:00`;
+  const naiveUtc = Date.parse(`${normalized}Z`);
+  if (!Number.isFinite(naiveUtc)) {
+    throw invalid();
+  }
+  let utcMs = naiveUtc;
+  for (let i = 0; i < 2; i += 1) {
+    utcMs = naiveUtc - timeZoneOffsetMs(zone, utcMs);
+  }
+  if (utcMs <= 0) {
+    throw invalid();
+  }
+  return utcMs;
 }
 
 function parseDeliverOption(
@@ -79,7 +140,11 @@ const automationCreateCommand = defineCommand({
     agent: { type: "string", description: "Agent slug (defaults to ANVA_AGENT_SLUG)" },
     name: { type: "string", description: "Human-readable automation name", required: true },
     cron: { type: "string", description: "Cron expression (5 or 6 fields)" },
-    once: { type: "string", description: "One-shot run time (ISO timestamp or epoch ms)" },
+    once: {
+      type: "string",
+      description:
+        "One-shot run time (ISO timestamp or epoch ms; naive times use --timezone, default UTC)",
+    },
     timezone: { type: "string", description: "IANA timezone (default UTC)" },
     script: { type: "string", description: "Shell command for preflight or pure script run" },
     "timeout-ms": { type: "string", description: "Script timeout in ms (default 60000)" },
@@ -115,7 +180,7 @@ const automationCreateCommand = defineCommand({
     }
 
     const triggerType = args.cron ? "cron" : "once";
-    const runAt = args.once ? parseRunAt(args.once) : undefined;
+    const runAt = args.once ? parseRunAt(args.once, args.timezone) : undefined;
     const timeoutMs = args["timeout-ms"] ? Number(args["timeout-ms"]) : undefined;
     if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 100)) {
       throw new AnvaError("invalid_args", "--timeout-ms must be an integer >= 100.");
@@ -167,7 +232,11 @@ const automationUpdateCommand = defineCommand({
     },
     disabled: { type: "boolean", description: "Disable the automation" },
     cron: { type: "string", description: "New cron expression (switches triggerType to cron)" },
-    once: { type: "string", description: "New one-shot time (switches triggerType to once)" },
+    once: {
+      type: "string",
+      description:
+        "New one-shot time (switches triggerType to once; naive times use --timezone or the stored timezone)",
+    },
     timezone: { type: "string", description: "New IANA timezone" },
     script: { type: "string", description: "New script command" },
     "timeout-ms": { type: "string", description: "New script timeout in ms" },
@@ -182,7 +251,16 @@ const automationUpdateCommand = defineCommand({
 
     const enabled = args.disabled ? false : args.enabled;
     const triggerType = args.cron ? "cron" : args.once ? "once" : undefined;
-    const runAt = args.once ? parseRunAt(args.once) : undefined;
+    let onceTimeZone = args.timezone;
+    if (args.once && !onceTimeZone) {
+      const list = await apiRequest<{ readonly automations: AutomationRecord[] }>(
+        conn,
+        "GET",
+        "/v1/automations",
+      );
+      onceTimeZone = list.automations.find((a) => a.id === args.id)?.timezone;
+    }
+    const runAt = args.once ? parseRunAt(args.once, onceTimeZone) : undefined;
     const timeoutMs = args["timeout-ms"] ? Number(args["timeout-ms"]) : undefined;
     if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 100)) {
       throw new AnvaError("invalid_args", "--timeout-ms must be an integer >= 100.");
