@@ -20,7 +20,10 @@ function timeZoneOffsetMs(timeZone: string, utcMs: number): number {
     second: "2-digit",
   });
   const parts: Record<string, string> = {};
-  for (const part of dtf.formatToParts(new Date(utcMs))) {
+  // Intl formats to whole seconds; drop sub-second precision so the offset
+  // does not absorb the timestamp's milliseconds.
+  const wholeSecondMs = Math.trunc(utcMs / 1000) * 1000;
+  for (const part of dtf.formatToParts(new Date(wholeSecondMs))) {
     if (part.type !== "literal") {
       parts[part.type] = part.value;
     }
@@ -33,7 +36,7 @@ function timeZoneOffsetMs(timeZone: string, utcMs: number): number {
     Number(parts.minute),
     Number(parts.second),
   );
-  return wallAsUtc - utcMs;
+  return wallAsUtc - wholeSecondMs;
 }
 
 function assertValidTimeZone(timeZone: string): void {
@@ -54,7 +57,7 @@ export function parseRunAt(raw: string, timeZone?: string): number {
       "invalid_args",
       `Invalid --once value "${raw}". Pass an ISO timestamp or epoch milliseconds.`,
     );
-  const trimmed = raw.trim();
+  const trimmed = raw.trim().replace(/^(\d{4}-\d{2}-\d{2})[ t]/, "$1T");
   const hasTimePart = trimmed.includes("T");
   const hasExplicitZone =
     hasTimePart && /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(trimmed.slice(trimmed.indexOf("T") + 1));

@@ -27,6 +27,19 @@ describe("parseRunAt", () => {
     );
   });
 
+  it("preserves milliseconds on naive timestamps", () => {
+    expect(parseRunAt("2026-12-12T20:00:00.250", "Asia/Shanghai")).toBe(
+      Date.parse("2026-12-12T12:00:00.250Z"),
+    );
+    expect(parseRunAt("2026-12-12T20:00:00.250")).toBe(Date.parse("2026-12-12T20:00:00.250Z"));
+  });
+
+  it("accepts a space separator between date and time", () => {
+    expect(parseRunAt("2026-12-12 20:00:00", "Asia/Shanghai")).toBe(
+      Date.parse("2026-12-12T12:00:00Z"),
+    );
+  });
+
   it("interprets naive timestamps as UTC when no timezone is given", () => {
     expect(parseRunAt("2026-12-12T20:00:00")).toBe(Date.parse("2026-12-12T20:00:00Z"));
   });
