@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AnvaStore,
+  createOarHarnessAdapter,
   type HarnessAdapter,
   type HarnessInputImage,
   type HarnessOpenOptions,
@@ -954,6 +955,72 @@ describe("ChannelRouter + TelegramChannel", () => {
         body: { chat_id: "42", message_thread_id: 88, rich_message: { markdown: codeBlock } },
       },
     ]);
+  });
+
+  it("starts threads by harness CLI name and preserves the default model only on the default harness", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-new-cli-test-"));
+    const paths = resolveAnvaPaths(home);
+    const store = new AnvaStore(paths.db);
+    const harness = createOarHarnessAdapter();
+    const threads = new ThreadManager({
+      store,
+      harness,
+      paths,
+      getApiConfig: () => ({ url: "http://127.0.0.1:1", token: "tok" }),
+    });
+    const tg = createMockTelegramFetch();
+    const router = createChannelRouter(
+      { store, harness, threads, paths },
+      { fetchImpl: tg.fetchImpl, pollTimeoutSec: 1 },
+    );
+
+    cleanups.push(async () => {
+      await router.stop();
+      await threads.shutdown();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    store.createAgent({
+      slug: "coder",
+      name: "Coder",
+      defaultHarness: "antigravity",
+      defaultModel: "gemini-4-neon-high",
+    });
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_BOT_TOKEN", "good-token");
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_ALLOWED_USER_IDS", "42");
+    const conn = await router.connect({ platform: "telegram", agentSlug: "coder" });
+
+    const cases = [
+      { command: "agy", id: "antigravity", model: "gemini-4-neon-high" },
+      { command: "droid", id: "factory", model: null },
+      { command: "qodercli", id: "qoder", model: null },
+    ];
+    for (const [index, { command, id, model }] of cases.entries()) {
+      const topic = 200 + index;
+      tg.pushUpdate({
+        update_id: 100 + index,
+        message: {
+          message_id: 50 + index,
+          message_thread_id: topic,
+          chat: { id: 42, type: "private" },
+          from: { id: 42, is_bot: false, first_name: "Alice" },
+          date: 2000 + index,
+          text: `/new ${command}`,
+        },
+      });
+      await waitFor(() =>
+        tg.calls.some((call) => call.body.message_thread_id === topic && richMarkdown(call)),
+      );
+      const reply = tg.calls.find(
+        (call) => call.body.message_thread_id === topic && richMarkdown(call),
+      );
+      expect(reply && richMarkdown(reply)).toContain(
+        `(harness=${id}${model ? `, model=${model}` : ""})`,
+      );
+      const route = store.getChannelRoute(conn.id, "42", String(topic));
+      expect(route && store.getThread(route.threadId)).toMatchObject({ harness: id, model });
+    }
   });
 
   it("lists /model commands and supports /new <harness> and /new unbinding", async () => {

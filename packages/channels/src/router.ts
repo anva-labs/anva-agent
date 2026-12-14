@@ -37,6 +37,12 @@ interface ActiveConnection {
 
 const SLASH_COMMANDS = new Set(["new", "stop", "model", "status", "usage"]);
 
+const HARNESS_CLI_ALIASES = new Map([
+  ["agy", "antigravity"],
+  ["droid", "factory"],
+  ["qodercli", "qoder"],
+]);
+
 const TELEGRAM_COMMANDS = [
   { command: "new", description: "Start a new thread (optional: /new <harness>)" },
   { command: "stop", description: "Abort the active turn on this thread" },
@@ -237,13 +243,16 @@ export function createChannelRouter(
         );
         return;
       }
-      if (!harness.has(requestedHarness)) {
+      const harnessId = harness.has(requestedHarness)
+        ? requestedHarness
+        : HARNESS_CLI_ALIASES.get(requestedHarness);
+      if (!harnessId || !harness.has(harnessId)) {
         await channel.sendText(target, `Unknown harness \`${requestedHarness}\`.`);
         return;
       }
       const thread = createBoundThread(connection, agent, target, {
-        harness: requestedHarness,
-        model: requestedHarness === agent.defaultHarness ? agent.defaultModel : null,
+        harness: harnessId,
+        model: harnessId === agent.defaultHarness ? agent.defaultModel : null,
       });
       await channel.sendText(
         target,
