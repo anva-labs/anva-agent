@@ -495,6 +495,14 @@ describe("ChannelRouter + TelegramChannel", () => {
       ),
     ).toBe(true);
 
+    const toolTraceSend = tg.calls.find(
+      (c) =>
+        c.method === "sendMessage" &&
+        typeof c.body.text === "string" &&
+        c.body.text.startsWith("🔧 read"),
+    );
+    expect(toolTraceSend?.body.disable_notification).toBe(true);
+
     const segmentIndex = (text: string) => tg.calls.findIndex((c) => richMarkdown(c) === text);
     const toolTraceIndex = tg.calls.findIndex(
       (c) =>

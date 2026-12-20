@@ -335,6 +335,7 @@ export class TelegramChannel {
               chatId: target.externalChatId,
               messageThreadId: target.externalThreadId || undefined,
               text,
+              disableNotification: true,
             });
             toolMessageId = String(sent.message_id);
           } else {
