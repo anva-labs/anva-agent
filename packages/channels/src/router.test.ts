@@ -568,7 +568,7 @@ describe("ChannelRouter + TelegramChannel", () => {
         text: "/usage",
       },
     });
-    await waitFor(() => tg.calls.some((c) => richMarkdown(c)?.includes("5h: 25%")));
+    await waitFor(() => tg.calls.some((c) => richMarkdown(c)?.includes("5h: 75% left")));
 
     tg.pushUpdate({
       update_id: 6,
