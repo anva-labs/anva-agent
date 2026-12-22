@@ -19,6 +19,8 @@ export interface ChannelSendInput {
   readonly target: string;
   readonly text?: string;
   readonly filePath?: string;
+  readonly sourceThreadId?: string;
+  readonly sourceLabel?: string;
 }
 
 export interface ChannelSendResult {

@@ -13,9 +13,11 @@ import { readMemory, readPersona } from "../home/agent-home.ts";
 import { loadAgentEnv } from "../home/env.ts";
 import type { AnvaPaths } from "../paths.ts";
 import {
+  type BackgroundDeliveryNote,
   buildSystemPromptSnapshot,
   type ChildCompletionNoticeSummary,
   formatChildNotificationsPrompt,
+  formatRecentBackgroundDeliveries,
   wrapInlineSystemContext,
 } from "../prompts.ts";
 import type { AnvaStore, ThreadRecord, ThreadSource, ThreadStatus } from "../store/db.ts";
@@ -122,6 +124,8 @@ const EVICT_INTERVAL_MS = 60_000;
 const RECENT_TOOLS_CAP = 20;
 const PREVIEW_CHAR_CAP = 2000;
 const LIVE_TAIL_CHARS = 400;
+const MAX_BACKGROUND_NOTES = 5;
+const MAX_BACKGROUND_EXCERPT_CHARS = 300;
 
 function clipText(
   text: string,
@@ -162,6 +166,7 @@ export class ThreadManager {
   private readonly active = new Map<string, ActiveThread>();
   private readonly opening = new Map<string, Promise<ActiveThread>>();
   private readonly pendingParentNotices = new Map<string, ChildCompletionNotice[]>();
+  private readonly backgroundNotes = new Map<string, BackgroundDeliveryNote[]>();
   private readonly flushingParents = new Set<string>();
   private readonly evictTimer: ReturnType<typeof setInterval>;
 
@@ -436,9 +441,27 @@ export class ThreadManager {
     };
   }
 
+  noteBackgroundDelivery(threadId: string, note: BackgroundDeliveryNote): void {
+    const compact = note.excerpt.trim().replace(/\s+/g, " ");
+    if (!compact) {
+      return;
+    }
+    const excerpt =
+      compact.length <= MAX_BACKGROUND_EXCERPT_CHARS
+        ? compact
+        : `${compact.slice(0, MAX_BACKGROUND_EXCERPT_CHARS - 3).trimEnd()}...`;
+    const list = this.backgroundNotes.get(threadId) ?? [];
+    list.push({ origin: note.origin, excerpt });
+    if (list.length > MAX_BACKGROUND_NOTES) {
+      list.splice(0, list.length - MAX_BACKGROUND_NOTES);
+    }
+    this.backgroundNotes.set(threadId, list);
+  }
+
   async shutdown(): Promise<void> {
     clearInterval(this.evictTimer);
     this.pendingParentNotices.clear();
+    this.backgroundNotes.clear();
     const daemonErr = new AnvaError("daemon_stopped", "Anva daemon is shutting down.", 503);
 
     const sessions = [...this.active.values()];
@@ -616,7 +639,7 @@ export class ThreadManager {
     text: string,
     inputId: string,
     waiter: TurnWaiter | null,
-    { images, deliverWhen, notifyParentThreadId, onDelivered }: AskInput,
+    { images, deliverWhen, notifyParentThreadId, onDelivered, source }: AskInput,
   ): Promise<number | null> {
     const run = session.deliverChain.then(async () => {
       // Pre-arm waiter before awaiting deliver() so fast or microtask turn completions never miss it.
@@ -626,7 +649,18 @@ export class ThreadManager {
       }
 
       const inlineSystem = session.pendingSystemPrompt;
-      const deliveredText = inlineSystem ? wrapInlineSystemContext(inlineSystem, text) : text;
+      let wireText = text;
+      let deliveredBackgroundNotes: BackgroundDeliveryNote[] | null = null;
+      if (preArmed && !session.handle.isRunning() && source === "channel") {
+        const notes = this.backgroundNotes.get(session.threadId);
+        if (notes?.length) {
+          deliveredBackgroundNotes = [...notes];
+          wireText = formatRecentBackgroundDeliveries(deliveredBackgroundNotes, wireText);
+        }
+      }
+      const deliveredText = inlineSystem
+        ? wrapInlineSystemContext(inlineSystem, wireText)
+        : wireText;
 
       let landed: HarnessDeliverLanded;
       try {
@@ -656,6 +690,18 @@ export class ThreadManager {
 
       if (inlineSystem) {
         session.pendingSystemPrompt = null;
+      }
+      if (deliveredBackgroundNotes) {
+        const current = this.backgroundNotes.get(session.threadId);
+        if (current) {
+          const deliveredSet = new Set(deliveredBackgroundNotes);
+          const kept = current.filter((note) => !deliveredSet.has(note));
+          if (kept.length > 0) {
+            this.backgroundNotes.set(session.threadId, kept);
+          } else {
+            this.backgroundNotes.delete(session.threadId);
+          }
+        }
       }
 
       const queued = !preArmed && session.turnInFlight && landed === "queued";

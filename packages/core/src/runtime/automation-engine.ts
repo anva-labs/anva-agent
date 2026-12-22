@@ -491,7 +491,7 @@ export class AutomationEngine {
             endedAt: endMs,
           });
           this.store.markAutomationCursor(automation.id, endMs);
-          await this.deliverOutput(automation, execRes.stdout);
+          await this.deliverOutput(automation, run.id, null, execRes.stdout);
           return;
         }
 
@@ -552,7 +552,7 @@ export class AutomationEngine {
       this.store.markAutomationCursor(automation.id, endMs);
 
       if (!askRes.async) {
-        await this.deliverOutput(automation, askRes.reply);
+        await this.deliverOutput(automation, run.id, askRes.threadId, askRes.reply);
       }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -564,7 +564,12 @@ export class AutomationEngine {
     }
   }
 
-  private async deliverOutput(automation: AutomationRecord, rawText: string): Promise<void> {
+  private async deliverOutput(
+    automation: AutomationRecord,
+    runId: string,
+    workerThreadId: string | null,
+    rawText: string,
+  ): Promise<void> {
     if (!automation.deliverTarget) {
       return;
     }
@@ -576,10 +581,15 @@ export class AutomationEngine {
     if (!channels) {
       return;
     }
+    const sourceLabel = workerThreadId
+      ? `automation=${automation.id} run=${runId} thread=${workerThreadId}`
+      : `automation=${automation.id} run=${runId} script`;
     await channels.send({
       agentSlug: automation.agentSlug,
       target: automation.deliverTarget,
       text: trimmed,
+      ...(workerThreadId ? { sourceThreadId: workerThreadId } : {}),
+      sourceLabel,
     });
   }
 }

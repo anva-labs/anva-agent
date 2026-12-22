@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { serve, type ServerType } from "@hono/node-server";
 import { createApiApp } from "./api/server.ts";
 import type { ChannelBridge, ChannelBridgeFactory } from "./channels/types.ts";
@@ -106,11 +106,41 @@ export function createAnvaApp(options: CreateAnvaAppOptions = {}): AnvaApp {
         agentSlug,
         target: threadId,
         text: trimmed,
+        sourceThreadId: threadId,
       });
     },
   });
 
-  channels = options.channels ? options.channels({ store, harness, threads, paths }) : null;
+  const rawChannels = options.channels
+    ? options.channels({ store, harness, threads, paths })
+    : null;
+  channels = rawChannels
+    ? {
+        ...rawChannels,
+        async send(input) {
+          const sent = await rawChannels.send(input);
+          if (sent.messageIds.length > 0) {
+            const route = store.getChannelRoute(
+              sent.connectionId,
+              sent.externalChatId,
+              sent.externalThreadId,
+            );
+            if (route && route.threadId !== input.sourceThreadId) {
+              const text = input.text?.trim() ?? "";
+              const fileTag = input.filePath ? `[file: ${basename(input.filePath)}]` : "";
+              const excerpt = [text, fileTag].filter(Boolean).join(" ");
+              if (excerpt) {
+                const origin =
+                  input.sourceLabel ??
+                  (input.sourceThreadId ? `thread=${input.sourceThreadId}` : "channel-send");
+                threads.noteBackgroundDelivery(route.threadId, { origin, excerpt });
+              }
+            }
+          }
+          return sent;
+        },
+      }
+    : null;
 
   const automations = new AutomationEngine({
     store,

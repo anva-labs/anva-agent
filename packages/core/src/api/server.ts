@@ -92,6 +92,7 @@ const sendChannelSchema = z
     target: z.string().min(1),
     text: z.string().optional(),
     filePath: z.string().min(1).optional(),
+    sourceThreadId: z.string().min(1).optional(),
   })
   .refine((val) => Boolean(val.text?.trim() || val.filePath?.trim()), {
     message: "Provide non-empty text or filePath.",
@@ -418,6 +419,7 @@ export function createApiApp(deps: ApiDeps): Hono {
       target: body.target,
       text: body.text,
       filePath: body.filePath,
+      sourceThreadId: body.sourceThreadId,
     });
     return c.json({ sent });
   });

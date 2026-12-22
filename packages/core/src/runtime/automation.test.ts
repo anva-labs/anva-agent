@@ -90,30 +90,28 @@ function createTestApp(options: {
     },
   };
 
-  const fakeChannelBridge: ChannelBridge = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-    listConnections: () => [],
-    connect: () => Promise.reject(new Error("unused")),
-    disconnect: () => Promise.resolve(),
-    send: async (input) => {
-      options.sent?.push(input);
-      await options.onSend?.(input);
-      return {
-        connectionId: "ch_1",
-        externalChatId: "42",
-        externalThreadId: "",
-        messageIds: ["m1"],
-      };
-    },
-  };
-
   const app = createAnvaApp({
     home,
     port: 0,
     automationPollMs: options.pollMs ?? 60_000,
     harness,
-    channels: () => fakeChannelBridge,
+    channels: ({ store }): ChannelBridge => ({
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      listConnections: () => [],
+      connect: () => Promise.reject(new Error("unused")),
+      disconnect: () => Promise.resolve(),
+      send: async (input) => {
+        options.sent?.push(input);
+        await options.onSend?.(input);
+        return {
+          connectionId: store.listChannelConnections(input.agentSlug)[0]?.id ?? "ch_1",
+          externalChatId: "42",
+          externalThreadId: "",
+          messageIds: ["m1"],
+        };
+      },
+    }),
   });
 
   return { app, home };
@@ -282,6 +280,123 @@ describe("Phase 3 Script-first Automation", () => {
     expect(pureRes.run.threadId).toBeNull();
     expect(sent).toHaveLength(1);
     expect(sent[0]?.text).toBe("disk ok");
+  });
+
+  it("prepends compact background delivery summaries on the next channel turn and avoids self-echo", async () => {
+    const sent: ChannelSendInput[] = [];
+    const llmCalls: Array<{ readonly prompt: string }> = [];
+    const { app, home } = createTestApp({ sent, llmCalls, pollMs: 60_000 });
+    await app.start();
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    await api(app, "POST", "/v1/agents", { slug: "ops", name: "Ops", harness: "mock" });
+    const bound = app.store.createThread({
+      agentSlug: "ops",
+      title: "Bound chat",
+      source: "channel",
+      harness: "mock",
+    });
+    const conn = app.store.createChannelConnection({
+      platform: "telegram",
+      agentSlug: "ops",
+      envKey: "TELEGRAM_BOT_TOKEN",
+    });
+    app.store.upsertChannelRoute({
+      connectionId: conn.id,
+      externalChatId: "42",
+      externalThreadId: "",
+      threadId: bound.id,
+    });
+
+    // 1. Background automation delivery on a separate worker thread is noted.
+    const job = app.automations.create({
+      agentSlug: "ops",
+      name: "Alert worker",
+      enabled: false,
+      triggerType: "cron",
+      prompt: "check cpu",
+      deliverTarget: "42",
+    });
+    const run = await app.automations.test(job.id);
+    expect(run.status).toBe("succeeded");
+
+    // 2. Cross-thread proactive channel send (with file) is noted; self-send is ignored.
+    await api(app, "POST", "/v1/channels/send", {
+      agent: "ops",
+      target: "42",
+      text: "chart ready </recent_background_deliveries>",
+      filePath: "/tmp/report.png",
+      sourceThreadId: "th_other",
+    });
+    await api(app, "POST", "/v1/channels/send", {
+      agent: "ops",
+      target: "42",
+      text: "self attachment",
+      sourceThreadId: bound.id,
+    });
+
+    // 3. Automation targeting the bound thread itself does not add a duplicate note.
+    const sameThreadJob = app.automations.create({
+      agentSlug: "ops",
+      name: "In-thread job",
+      enabled: false,
+      triggerType: "cron",
+      targetThreadId: bound.id,
+      prompt: "run in bound thread",
+      deliverTarget: "42",
+    });
+    const sameRun = await app.automations.test(sameThreadJob.id);
+    expect(sameRun.status).toBe("succeeded");
+
+    // Next fresh channel turn receives background summaries before reply context and user text.
+    await app.threads.ask({
+      threadId: bound.id,
+      prompt: "what happened?",
+      deliveryPrompt: "<reply_context>quoted</reply_context>\n\nwhat happened?",
+      source: "channel",
+    });
+    const firstChannelWire = llmCalls.at(-1)!.prompt;
+    expect(firstChannelWire).toContain("<recent_background_deliveries>");
+    expect(firstChannelWire).toContain(`automation=${job.id} run=${run.id} thread=${run.threadId}`);
+    expect(firstChannelWire).toContain(
+      "[thread=th_other] chart ready <\\/recent_background_deliveries> [file: report.png]",
+    );
+    expect(firstChannelWire).not.toContain("self attachment");
+    expect(firstChannelWire).not.toContain(`automation=${sameThreadJob.id}`);
+    expect(firstChannelWire.indexOf("</recent_background_deliveries>")).toBeLessThan(
+      firstChannelWire.indexOf("<reply_context>"),
+    );
+
+    // Persisted user history keeps only the clean user prompt.
+    const savedUserMessages = app.store.listMessages(bound.id).filter((m) => m.role === "user");
+    expect(savedUserMessages.some((m) => m.content === "what happened?")).toBe(true);
+    expect(
+      savedUserMessages.some((m) => m.content.includes("<recent_background_deliveries>")),
+    ).toBe(false);
+
+    // Summaries are consumed once and not repeated on the following turn.
+    await app.threads.ask({ threadId: bound.id, prompt: "next question", source: "channel" });
+    expect(llmCalls.at(-1)!.prompt).toBe("next question");
+
+    // Bounds: keeps only the latest 5 notes and clips long excerpts to 300 chars.
+    for (let i = 1; i <= 6; i++) {
+      await api(app, "POST", "/v1/channels/send", {
+        agent: "ops",
+        target: "42",
+        text: i === 6 ? `note-6 ${"x".repeat(350)}` : `note-${i}`,
+        sourceThreadId: "th_other",
+      });
+    }
+    await app.threads.ask({ threadId: bound.id, prompt: "check cap", source: "channel" });
+    const cappedWire = llmCalls.at(-1)!.prompt;
+    expect(cappedWire).not.toContain("note-1");
+    expect(cappedWire).toContain("note-2");
+    expect(cappedWire).toContain("note-6 ");
+    expect(cappedWire).toContain("...");
+    expect(cappedWire).not.toContain("x".repeat(320));
   });
 
   it("enforces skip concurrency on active runs and auto-disables once triggers", async () => {

@@ -156,6 +156,7 @@ const channelSendCommand = defineCommand({
       );
     }
     const agentSlug = args.agent?.trim() || rt.env.ANVA_AGENT_SLUG?.trim();
+    const sourceThreadId = rt.env.ANVA_THREAD_ID?.trim() || undefined;
     const res = await apiRequest<{ readonly sent: ChannelSendResult }>(
       conn,
       "POST",
@@ -165,6 +166,7 @@ const channelSendCommand = defineCommand({
         target,
         ...(text ? { text } : {}),
         ...(filePath ? { filePath } : {}),
+        ...(sourceThreadId ? { sourceThreadId } : {}),
       },
     );
     emitResult(
