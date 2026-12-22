@@ -20,7 +20,7 @@ peerDependencyRules:
 autoInstallPeers: false
 saveExact: true
 minimumReleaseAgeExclude:
-  - "@botiverse/oar@0.130.1"
+  - "@botiverse/oar@0.157.0"
   - "@voidzero-dev/vite-plus-core@8.3.8001"
   - "@voidzero-dev/vite-plus-darwin-arm64@1.8.0"
   - "@voidzero-dev/vite-plus-darwin-x64@1.8.0"
@@ -34,5 +34,3 @@ minimumReleaseAgeExclude:
 allowBuilds:
   "@google/genai": false
   protobufjs: false
-patchedDependencies:
-  "@botiverse/oar@0.130.1": patches/@botiverse__oar@0.130.1.patch
