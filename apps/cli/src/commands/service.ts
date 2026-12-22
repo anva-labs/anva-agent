@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { homedir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AnvaError, resolveAnvaPaths, type RuntimeInfoFile } from "@anva/core";
+import { AnvaError, resolveAnvaPaths, writeRestartNotice, type RuntimeInfoFile } from "@anva/core";
 import { defineCommand } from "citty";
 import { emitResult, getCliRuntime } from "../context.ts";
 
@@ -481,6 +481,11 @@ const serviceRestartCommand = defineCommand({
       description:
         "Defer restart by N seconds in the background (1-300; useful inside agent turns)",
     },
+    notify: {
+      type: "boolean",
+      description:
+        "Notify the originating thread once restarted (default when ANVA_THREAD_ID is set; use --no-notify to disable)",
+    },
     json: { type: "boolean", description: "Print structured JSON output" },
   },
   run({ args }) {
@@ -498,8 +503,21 @@ const serviceRestartCommand = defineCommand({
     const env = supervisorEnv(os, rt.env);
     const unitPath = requireInstalledUnit(os, rt.env);
     const supervisor = os === "linux" ? "systemd" : "launchd";
+    const paths = resolveAnvaPaths(rt.env.ANVA_HOME);
+    const notifyThreadId =
+      args.notify !== false ? rt.env.ANVA_THREAD_ID?.trim() || undefined : undefined;
+    const writeNoticeIfNeeded = () => {
+      if (notifyThreadId) {
+        writeRestartNotice(paths.restartNotice, {
+          threadId: notifyThreadId,
+          requestedAt: Date.now(),
+        });
+      }
+    };
+    const notifySuffix = notifyThreadId ? ` Will notify thread ${notifyThreadId} once ready.` : "";
 
     if (delaySeconds > 0) {
+      writeNoticeIfNeeded();
       const cmd =
         os === "linux"
           ? `sleep ${delaySeconds} && systemctl --user restart ${SYSTEMD_UNIT_NAME}`
@@ -512,20 +530,41 @@ const serviceRestartCommand = defineCommand({
       child.unref();
       emitResult(
         args.json,
-        { scheduled: true, delaySeconds, supervisor },
-        `Scheduled ${supervisor} service restart in ${delaySeconds}s.`,
+        {
+          scheduled: true,
+          delaySeconds,
+          supervisor,
+          ...(notifyThreadId ? { notifyThreadId } : {}),
+        },
+        `Scheduled ${supervisor} service restart in ${delaySeconds}s.${notifySuffix}`,
       );
       return;
     }
 
-    if (os === "linux") {
-      runExec("systemctl", ["--user", "restart", SYSTEMD_UNIT_NAME], env);
-      emitResult(args.json, { restarted: true, supervisor }, `Restarted ${SYSTEMD_UNIT_NAME}`);
-      return;
-    }
+    writeNoticeIfNeeded();
+    try {
+      if (os === "linux") {
+        runExec("systemctl", ["--user", "restart", SYSTEMD_UNIT_NAME], env);
+        emitResult(
+          args.json,
+          { restarted: true, supervisor, ...(notifyThreadId ? { notifyThreadId } : {}) },
+          `Restarted ${SYSTEMD_UNIT_NAME}.${notifySuffix}`,
+        );
+        return;
+      }
 
-    startLaunchd(env, unitPath, true);
-    emitResult(args.json, { restarted: true, supervisor }, `Restarted ${LAUNCHD_LABEL}`);
+      startLaunchd(env, unitPath, true);
+      emitResult(
+        args.json,
+        { restarted: true, supervisor, ...(notifyThreadId ? { notifyThreadId } : {}) },
+        `Restarted ${LAUNCHD_LABEL}.${notifySuffix}`,
+      );
+    } catch (error) {
+      if (notifyThreadId) {
+        rmSync(paths.restartNotice, { force: true });
+      }
+      throw error;
+    }
   },
 });
 

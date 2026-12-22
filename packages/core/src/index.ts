@@ -102,8 +102,12 @@ export {
 } from "./runtime/script-runner.ts";
 export { createApiApp, type ApiDeps } from "./api/server.ts";
 export {
+  RESTART_NOTICE_TTL_MS,
+  consumeRestartNotice,
   createAnvaApp,
+  writeRestartNotice,
   type AnvaApp,
   type CreateAnvaAppOptions,
+  type RestartNoticeFile,
   type RuntimeInfoFile,
 } from "./app.ts";
