@@ -307,10 +307,21 @@ export class AutomationEngine {
     }
   }
 
-  async test(id: string): Promise<AutomationRunRecord> {
+  async test(
+    id: string,
+    options?: { readonly preflightOnly?: boolean },
+  ): Promise<AutomationRunRecord> {
     const automation = this.store.getAutomation(id);
     if (!automation) {
       throw new AnvaError("automation_not_found", `Automation "${id}" was not found.`, 404);
+    }
+    const preflightOnly = options?.preflightOnly === true;
+    if (preflightOnly && !automation.scriptCommand) {
+      throw new AnvaError(
+        "invalid_request",
+        `Automation "${id}" has no scriptCommand to validate with --preflight-only.`,
+        400,
+      );
     }
     if (this.runningAutomationIds.has(id)) {
       throw new AnvaError(
@@ -326,7 +337,7 @@ export class AutomationEngine {
       status: automation.scriptCommand ? "running_script" : "running_agent",
       startedAt: Date.now(),
     });
-    const execPromise = this.executeRun(automation, run).finally(() => {
+    const execPromise = this.executeRun(automation, run, { preflightOnly }).finally(() => {
       this.runningAutomationIds.delete(id);
       this.inFlightRuns.delete(execPromise);
     });
@@ -421,7 +432,12 @@ export class AutomationEngine {
     }
   }
 
-  private async executeRun(automation: AutomationRecord, run: AutomationRunRecord): Promise<void> {
+  private async executeRun(
+    automation: AutomationRecord,
+    run: AutomationRunRecord,
+    options?: { readonly preflightOnly?: boolean },
+  ): Promise<void> {
+    const preflightOnly = options?.preflightOnly === true;
     let preflightContext: unknown;
     let hasPreflightContext = false;
 
@@ -490,12 +506,28 @@ export class AutomationEngine {
             scriptStderr: execRes.stderr,
             endedAt: endMs,
           });
-          this.store.markAutomationCursor(automation.id, endMs);
-          await this.deliverOutput(automation, run.id, null, execRes.stdout);
+          if (!preflightOnly) {
+            this.store.markAutomationCursor(automation.id, endMs);
+            await this.deliverOutput(automation, run.id, null, execRes.stdout);
+          }
           return;
         }
 
-        const outcome = parsePreflightJson(execRes.stdout);
+        let outcome;
+        try {
+          outcome = parsePreflightJson(execRes.stdout);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          this.recordRunUpdate(run.id, {
+            status: "failed",
+            scriptExitCode: execRes.exitCode,
+            scriptStdout: execRes.stdout,
+            scriptStderr: execRes.stderr,
+            error: detail,
+            endedAt: Date.now(),
+          });
+          return;
+        }
         if (!outcome.runAgent) {
           const endMs = Date.now();
           this.recordRunUpdate(run.id, {
@@ -505,7 +537,20 @@ export class AutomationEngine {
             scriptStderr: execRes.stderr,
             endedAt: endMs,
           });
-          this.store.markAutomationCursor(automation.id, endMs);
+          if (!preflightOnly) {
+            this.store.markAutomationCursor(automation.id, endMs);
+          }
+          return;
+        }
+
+        if (preflightOnly) {
+          this.recordRunUpdate(run.id, {
+            status: "succeeded",
+            scriptExitCode: execRes.exitCode,
+            scriptStdout: execRes.stdout,
+            scriptStderr: execRes.stderr,
+            endedAt: Date.now(),
+          });
           return;
         }
 

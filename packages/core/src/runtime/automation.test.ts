@@ -608,4 +608,83 @@ describe("Phase 3 Script-first Automation", () => {
 
     expect(() => new AnvaStore(dbPath)).toThrow(/newer/i);
   });
+
+  it("validates preflight contracts via preflightOnly without running the agent or advancing cursor", async () => {
+    const llmCalls: Array<{ readonly prompt: string }> = [];
+    const sent: ChannelSendInput[] = [];
+    const { app, home } = createTestApp({ llmCalls, sent });
+    await app.start();
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    await api(app, "POST", "/v1/agents", { slug: "ops", name: "Ops", harness: "mock" });
+
+    // Valid preflight JSON with runAgent: true -> succeeds without invoking LLM or advancing cursor
+    const valid = await api<{ readonly automation: AutomationRecord }>(
+      app,
+      "POST",
+      "/v1/automations",
+      {
+        agent: "ops",
+        name: "Preflight Check",
+        triggerType: "cron",
+        cronExpr: "0 9 * * *",
+        scriptCommand: `node -e 'console.log(JSON.stringify({ runAgent: true, context: { ok: 1 } }))'`,
+        prompt: "Do work",
+        deliverTarget: "42",
+      },
+    );
+    const okRun = await api<{ readonly run: AutomationRunRecord }>(
+      app,
+      "POST",
+      `/v1/automations/${valid.automation.id}/test`,
+      { preflightOnly: true },
+    );
+    expect(okRun.run.status).toBe("succeeded");
+    expect(okRun.run.threadId).toBeNull();
+    expect(okRun.run.scriptExitCode).toBe(0);
+    expect(llmCalls).toHaveLength(0);
+    expect(sent).toHaveLength(0);
+    expect(app.store.getAutomation(valid.automation.id)?.lastCursorAt).toBeNull();
+
+    // Invalid preflight JSON -> fails with contract example and keeps scriptExitCode/stdout
+    await api(app, "PATCH", `/v1/automations/${valid.automation.id}`, {
+      scriptCommand: `echo "plain text"`,
+    });
+    const badRun = await api<{ readonly run: AutomationRunRecord }>(
+      app,
+      "POST",
+      `/v1/automations/${valid.automation.id}/test`,
+      { preflightOnly: true },
+    );
+    expect(badRun.run.status).toBe("failed");
+    expect(badRun.run.scriptExitCode).toBe(0);
+    expect(badRun.run.error).toContain('{"runAgent": true, "context": "..."}');
+    expect(llmCalls).toHaveLength(0);
+
+    // Prompt-only automation rejects preflightOnly with 400
+    const promptOnly = await api<{ readonly automation: AutomationRecord }>(
+      app,
+      "POST",
+      "/v1/automations",
+      {
+        agent: "ops",
+        name: "Prompt Only",
+        triggerType: "cron",
+        cronExpr: "0 9 * * *",
+        prompt: "Hello",
+      },
+    );
+    const badRes = await fetch(`${app.url}/v1/automations/${promptOnly.automation.id}/test`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${app.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ preflightOnly: true }),
+    });
+    expect(badRes.status).toBe(400);
+  });
 });

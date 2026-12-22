@@ -105,6 +105,46 @@ function parseDeliverOption(
   return trimmed;
 }
 
+function formatAutomationSummary(automation: AutomationRecord): string {
+  const state = automation.enabled ? "enabled" : "disabled";
+  const sched =
+    automation.triggerType === "cron"
+      ? `cron=${automation.cronExpr} (${automation.timezone})`
+      : `once=${automation.runAt !== null ? new Date(automation.runAt).toISOString() : "-"}`;
+  const next = automation.nextRunAt ? `, next=${new Date(automation.nextRunAt).toISOString()}` : "";
+  return `${automation.id}, ${state}, ${sched}${next}`;
+}
+
+function toCamelCase(key: string): string {
+  return key.replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
+}
+
+function rejectExtraArgs(
+  args: Record<string, unknown> & { readonly _: string[] },
+  definedArgs: unknown,
+  expectedPositionals: number,
+  usage: string,
+): void {
+  const allowedKeys = new Set<string>(["_"]);
+  if (typeof definedArgs === "object" && definedArgs !== null) {
+    for (const key of Object.keys(definedArgs)) {
+      allowedKeys.add(key);
+      allowedKeys.add(toCamelCase(key));
+    }
+  }
+  const unknownOption = Object.keys(args).find((key) => !allowedKeys.has(key));
+  if (unknownOption) {
+    throw new AnvaError("invalid_args", `Unknown option "${unknownOption}". ${usage}`);
+  }
+  if (args._.length > expectedPositionals) {
+    const extra = args._.slice(expectedPositionals).join(" ");
+    throw new AnvaError("invalid_args", `Unexpected argument "${extra}". ${usage}`);
+  }
+}
+
+const SCRIPT_ARG_DESCRIPTION =
+  'Shell command for preflight or pure script run. With --prompt, the last non-empty stdout line must be JSON: {"runAgent": boolean, "context"?: any}';
+
 const automationListCommand = defineCommand({
   meta: {
     name: "list",
@@ -149,7 +189,7 @@ const automationCreateCommand = defineCommand({
         "One-shot run time (ISO timestamp or epoch ms; naive times use --timezone, default UTC)",
     },
     timezone: { type: "string", description: "IANA timezone (default UTC)" },
-    script: { type: "string", description: "Shell command for preflight or pure script run" },
+    script: { type: "string", description: SCRIPT_ARG_DESCRIPTION },
     "timeout-ms": { type: "string", description: "Script timeout in ms (default 60000)" },
     prompt: { type: "string", description: "Agent prompt (omit for pure script mode)" },
     thread: {
@@ -213,11 +253,12 @@ const automationCreateCommand = defineCommand({
         ...(deliverTarget !== undefined ? { deliverTarget } : {}),
       },
     );
-    emitResult(
-      args.json,
-      res,
-      `Created automation "${res.automation.name}" (${res.automation.id})`,
-    );
+    const summary = `Created automation "${res.automation.name}" (${formatAutomationSummary(res.automation)})`;
+    const tip =
+      res.automation.scriptCommand && res.automation.prompt
+        ? `\nTip: validate the preflight JSON contract with "anva automation test ${res.automation.id} --preflight-only".`
+        : "";
+    emitResult(args.json, res, `${summary}${tip}`);
   },
 });
 
@@ -231,9 +272,12 @@ const automationUpdateCommand = defineCommand({
     name: { type: "string", description: "New name" },
     enabled: {
       type: "boolean",
-      description: "Enable the automation (use --no-enabled to disable)",
+      description: 'Enable the automation (prefer "anva automation enable/disable <id>")',
     },
-    disabled: { type: "boolean", description: "Disable the automation" },
+    disabled: {
+      type: "boolean",
+      description: 'Disable the automation (prefer "anva automation disable <id>")',
+    },
     cron: { type: "string", description: "New cron expression (switches triggerType to cron)" },
     once: {
       type: "string",
@@ -241,15 +285,31 @@ const automationUpdateCommand = defineCommand({
         "New one-shot time (switches triggerType to once; naive times use --timezone or the stored timezone)",
     },
     timezone: { type: "string", description: "New IANA timezone" },
-    script: { type: "string", description: "New script command" },
+    script: { type: "string", description: SCRIPT_ARG_DESCRIPTION },
     "timeout-ms": { type: "string", description: "New script timeout in ms" },
     prompt: { type: "string", description: "New prompt text" },
     thread: { type: "string", description: 'Target thread ID (or "none" to use a new thread)' },
     deliver: { type: "string", description: 'Channel target or "none"' },
     json: { type: "boolean", description: "Print structured JSON output" },
   },
-  async run({ args }) {
+  async run({ args, cmd }) {
     const rt = getCliRuntime();
+    rejectExtraArgs(
+      args,
+      cmd.args,
+      1,
+      'Usage: anva automation update <id> [options]. To toggle state, use "anva automation enable <id>" or "anva automation disable <id>".',
+    );
+    if (args.enabled === true && args.disabled === true) {
+      throw new AnvaError(
+        "invalid_args",
+        'Cannot pass both --enabled and --disabled. Use "anva automation enable <id>" or "anva automation disable <id>".',
+      );
+    }
+    if (args.cron !== undefined && args.once !== undefined) {
+      throw new AnvaError("invalid_args", "Pass either --cron or --once, not both.");
+    }
+
     const conn = resolveConnection(rt.env);
 
     const enabled = args.disabled ? false : args.enabled;
@@ -298,7 +358,59 @@ const automationUpdateCommand = defineCommand({
     emitResult(
       args.json,
       res,
-      `Updated automation "${res.automation.name}" (${res.automation.id})`,
+      `Updated automation "${res.automation.name}" (${formatAutomationSummary(res.automation)})`,
+    );
+  },
+});
+
+const automationEnableCommand = defineCommand({
+  meta: {
+    name: "enable",
+    description: "Enable an automation",
+  },
+  args: {
+    id: { type: "positional", description: "Automation ID (au_xxx)", required: true },
+    json: { type: "boolean", description: "Print structured JSON output" },
+  },
+  async run({ args, cmd }) {
+    rejectExtraArgs(args, cmd.args, 1, "Usage: anva automation enable <id> [--json]");
+    const conn = resolveConnection(getCliRuntime().env);
+    const res = await apiRequest<{ readonly automation: AutomationRecord }>(
+      conn,
+      "PATCH",
+      `/v1/automations/${encodeURIComponent(args.id)}`,
+      { enabled: true },
+    );
+    emitResult(
+      args.json,
+      res,
+      `Enabled automation "${res.automation.name}" (${formatAutomationSummary(res.automation)})`,
+    );
+  },
+});
+
+const automationDisableCommand = defineCommand({
+  meta: {
+    name: "disable",
+    description: "Disable an automation",
+  },
+  args: {
+    id: { type: "positional", description: "Automation ID (au_xxx)", required: true },
+    json: { type: "boolean", description: "Print structured JSON output" },
+  },
+  async run({ args, cmd }) {
+    rejectExtraArgs(args, cmd.args, 1, "Usage: anva automation disable <id> [--json]");
+    const conn = resolveConnection(getCliRuntime().env);
+    const res = await apiRequest<{ readonly automation: AutomationRecord }>(
+      conn,
+      "PATCH",
+      `/v1/automations/${encodeURIComponent(args.id)}`,
+      { enabled: false },
+    );
+    emitResult(
+      args.json,
+      res,
+      `Disabled automation "${res.automation.name}" (${formatAutomationSummary(res.automation)})`,
     );
   },
 });
@@ -330,18 +442,31 @@ const automationTestCommand = defineCommand({
   },
   args: {
     id: { type: "positional", description: "Automation ID (au_xxx)", required: true },
+    "preflight-only": {
+      type: "boolean",
+      description:
+        "Run only the preflight script and validate its JSON contract without running the agent",
+    },
     json: { type: "boolean", description: "Print structured JSON output" },
   },
-  async run({ args }) {
+  async run({ args, cmd }) {
+    rejectExtraArgs(
+      args,
+      cmd.args,
+      1,
+      "Usage: anva automation test <id> [--preflight-only] [--json]",
+    );
     const conn = resolveConnection(getCliRuntime().env);
+    const preflightOnly = args["preflight-only"] === true;
     const res = await apiRequest<{ readonly run: AutomationRunRecord }>(
       conn,
       "POST",
       `/v1/automations/${encodeURIComponent(args.id)}/test`,
+      preflightOnly ? { preflightOnly: true } : undefined,
     );
     const r = res.run;
     const detail = [
-      `Run ${r.id}: status=${r.status}`,
+      `Run ${r.id}${preflightOnly ? " (preflight-only)" : ""}: status=${r.status}`,
       ...(r.threadId ? [`thread=${r.threadId}`] : []),
       ...(r.scriptExitCode !== null ? [`exitCode=${r.scriptExitCode}`] : []),
       ...(r.error ? [`error=${r.error}`] : []),
@@ -385,6 +510,8 @@ export const automationCommand = defineCommand({
     list: automationListCommand,
     create: automationCreateCommand,
     update: automationUpdateCommand,
+    enable: automationEnableCommand,
+    disable: automationDisableCommand,
     delete: automationDeleteCommand,
     test: automationTestCommand,
     runs: automationRunsCommand,
