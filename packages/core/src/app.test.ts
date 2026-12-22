@@ -449,7 +449,7 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
     expect(seenInputs[0]).toContain("You are a strict Rust reviewer.");
     expect(seenInputs[0]).toContain("<memory_snapshot>");
     expect(seenInputs[0]).toContain("<anva_runtime>");
-    expect(seenInputs[0]).toContain("service restart --delay <seconds>");
+    expect(seenInputs[0]).toContain("service restart [--delay <seconds>]");
     expect(seenInputs[0]).toContain("</system_context>\n\nfirst question");
 
     expect(seenInputs[1]).toBe("second question");
