@@ -3,9 +3,16 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { homedir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AnvaError, resolveAnvaPaths, writeRestartNotice, type RuntimeInfoFile } from "@anva/core";
+import {
+  AnvaError,
+  resolveAnvaPaths,
+  writeRestartNotice,
+  type RuntimeInfoFile,
+  type ThreadRecord,
+  type ThreadRuntimeStatus,
+} from "@anva/core";
 import { defineCommand } from "citty";
-import { emitResult, getCliRuntime } from "../context.ts";
+import { apiRequest, emitResult, getCliRuntime, resolveConnection } from "../context.ts";
 
 export const LAUNCHD_LABEL = "dev.anva.daemon";
 export const SYSTEMD_UNIT_NAME = "anva.service";
@@ -470,6 +477,43 @@ const serviceStopCommand = defineCommand({
   },
 });
 
+export interface RunningThreadSummary {
+  readonly id: string;
+  readonly agentSlug: string;
+  readonly title: string;
+}
+
+export async function findOtherRunningThreads(
+  env: NodeJS.ProcessEnv,
+  excludeThreadId?: string,
+): Promise<RunningThreadSummary[]> {
+  let conn: { readonly url: string; readonly token: string };
+  try {
+    conn = resolveConnection(env);
+  } catch {
+    return [];
+  }
+  try {
+    const res = await apiRequest<{
+      readonly threads: Array<ThreadRecord & { readonly runtime?: ThreadRuntimeStatus }>;
+    }>(conn, "GET", "/v1/threads");
+    return res.threads
+      .filter((t) => {
+        if (excludeThreadId && t.id === excludeThreadId) {
+          return false;
+        }
+        return t.runtime?.running ?? t.status === "running";
+      })
+      .map((t) => ({
+        id: t.id,
+        agentSlug: t.agentSlug,
+        title: t.title,
+      }));
+  } catch {
+    return [];
+  }
+}
+
 const serviceRestartCommand = defineCommand({
   meta: {
     name: "restart",
@@ -481,6 +525,10 @@ const serviceRestartCommand = defineCommand({
       description:
         "Defer restart by N seconds in the background (1-300; useful inside agent turns)",
     },
+    force: {
+      type: "boolean",
+      description: "Restart even if other threads are currently running",
+    },
     notify: {
       type: "boolean",
       description:
@@ -488,7 +536,7 @@ const serviceRestartCommand = defineCommand({
     },
     json: { type: "boolean", description: "Print structured JSON output" },
   },
-  run({ args }) {
+  async run({ args }) {
     const rt = getCliRuntime();
     let delaySeconds = 0;
     if (args.delay !== undefined) {
@@ -499,13 +547,27 @@ const serviceRestartCommand = defineCommand({
       delaySeconds = parsed;
     }
 
+    const currentThreadId = rt.env.ANVA_THREAD_ID?.trim() || undefined;
+    if (!args.force) {
+      const others = await findOtherRunningThreads(rt.env, currentThreadId);
+      if (others.length > 0) {
+        const list = others
+          .map((t) => `${t.id} (${t.agentSlug}${t.title ? `: ${t.title}` : ""})`)
+          .join(", ");
+        throw new AnvaError(
+          "service_busy",
+          `Refusing to restart while ${others.length} other thread(s) are running: ${list}. Wait for them to finish or pass --force to interrupt them.`,
+          409,
+        );
+      }
+    }
+
     const os = requireSupportedOs();
     const env = supervisorEnv(os, rt.env);
     const unitPath = requireInstalledUnit(os, rt.env);
     const supervisor = os === "linux" ? "systemd" : "launchd";
     const paths = resolveAnvaPaths(rt.env.ANVA_HOME);
-    const notifyThreadId =
-      args.notify !== false ? rt.env.ANVA_THREAD_ID?.trim() || undefined : undefined;
+    const notifyThreadId = args.notify !== false ? currentThreadId : undefined;
     const writeNoticeIfNeeded = () => {
       if (notifyThreadId) {
         writeRestartNotice(paths.restartNotice, {
