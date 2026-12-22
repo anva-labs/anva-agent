@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { AnvaError } from "../errors.ts";
 import type {
   HarnessAdapter,
+  HarnessCompactResult,
   HarnessContextUsage,
   HarnessDeliverLanded,
   HarnessDeliverWhen,
@@ -118,6 +119,12 @@ export interface ThreadStatusDetail {
 export interface ChildCompletionNotice extends ChildCompletionNoticeSummary {
   readonly parentThreadId: string;
 }
+
+export type CompactThreadResult = HarnessCompactResult & {
+  readonly thread: ThreadRecord;
+  readonly before: HarnessContextUsage | null;
+  readonly after: HarnessContextUsage | null;
+};
 
 const DEFAULT_IDLE_TTL_MS = 15 * 60_000;
 const EVICT_INTERVAL_MS = 60_000;
@@ -382,6 +389,68 @@ export class ThreadManager {
     }
     await session.handle.abort();
     return { stopped: true };
+  }
+
+  async compactThread(threadId: string): Promise<CompactThreadResult> {
+    const thread = this.store.getThread(threadId);
+    if (!thread) {
+      throw new AnvaError("thread_not_found", `Thread "${threadId}" was not found.`, 404);
+    }
+    const declared = this.harness.manualCompaction?.(thread.harness);
+    if (declared?.kind === "unsupported") {
+      return {
+        kind: "unsupported",
+        reason: declared.reason,
+        thread,
+        before: null,
+        after: null,
+      };
+    }
+
+    const existing = this.active.get(threadId);
+    if (existing && (existing.turnInFlight || existing.handle.isRunning())) {
+      throw new AnvaError(
+        "thread_busy",
+        `Thread "${threadId}" has an active turn; wait for it to finish or /stop it before compacting.`,
+        409,
+      );
+    }
+    if (!existing && !thread.nativeSessionId) {
+      throw new AnvaError(
+        "invalid_request",
+        "Thread has no conversation history to compact yet.",
+        400,
+      );
+    }
+
+    const session = existing ?? (await this.ensureSession(thread));
+    if (session.turnInFlight || session.handle.isRunning()) {
+      throw new AnvaError(
+        "thread_busy",
+        `Thread "${threadId}" has an active turn; wait for it to finish or /stop it before compacting.`,
+        409,
+      );
+    }
+    if (!session.handle.compact) {
+      return {
+        kind: "unsupported",
+        reason: `Harness "${thread.harness}" does not support manual compaction.`,
+        thread,
+        before: session.handle.contextUsage(),
+        after: session.handle.contextUsage(),
+      };
+    }
+
+    const before = session.handle.contextUsage();
+    const outcome = await session.handle.compact();
+    const after = session.handle.contextUsage();
+    session.lastActivityAt = Date.now();
+    return {
+      ...outcome,
+      thread,
+      before,
+      after,
+    };
   }
 
   getThreadRuntimeStatus(threadId: string): ThreadRuntimeStatus {

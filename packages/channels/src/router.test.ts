@@ -1543,4 +1543,162 @@ describe("ChannelRouter + TelegramChannel", () => {
       ),
     ).toHaveLength(1);
   });
+
+  it("handles Telegram /compact for supported, unsupported, empty, and busy threads", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-compact-test-"));
+    const paths = resolveAnvaPaths(home);
+    const store = new AnvaStore(paths.db);
+    let compactCalls = 0;
+    let openedUnsupported = 0;
+
+    const compactHarness: HarnessAdapter = {
+      has: (id) => id === "supported" || id === "unsupported",
+      refusesEnv: () => false,
+      manualCompaction: (id) =>
+        id === "supported"
+          ? { kind: "supported", activeTurn: "reject" }
+          : { kind: "unsupported", reason: "No verified compaction boundary." },
+      catalog: () => Promise.resolve([]),
+      probe: (id) =>
+        Promise.resolve({
+          id,
+          name: id,
+          installed: true,
+          noEnv: false,
+          auth: { kind: "signed_in" },
+        }),
+      models: () => Promise.resolve({ kind: "ok", models: [] }),
+      open: (options, callbacks) => {
+        if (options.harness === "unsupported") {
+          openedUnsupported += 1;
+        }
+        let tokens = 8000;
+        let running = false;
+        const handle: HarnessSessionHandle = {
+          id: options.resume ?? `sess_${options.harness}`,
+          noEnv: false,
+          supportsImages: false,
+          deliver: (text) => {
+            if (text === "hang") {
+              running = true;
+              return Promise.resolve("prompted");
+            }
+            queueMicrotask(() => {
+              callbacks.onTextDelta(`ok:${text}`);
+              callbacks.onTurnEnded({ kind: "completed" });
+            });
+            return Promise.resolve("prompted");
+          },
+          abort: () => {
+            running = false;
+            callbacks.onTurnEnded({ kind: "aborted" });
+            return Promise.resolve();
+          },
+          compact: () => {
+            compactCalls += 1;
+            tokens = 1500;
+            return Promise.resolve({ kind: "completed" });
+          },
+          dispose: () => Promise.resolve(),
+          contextUsage: () => ({
+            tokens,
+            contextWindow: 100_000,
+            percent: Math.round(tokens / 1000),
+          }),
+          activeModel: () => "m1",
+          isRunning: () => running,
+        };
+        return Promise.resolve(handle);
+      },
+    };
+
+    const threads = new ThreadManager({
+      store,
+      harness: compactHarness,
+      paths,
+      getApiConfig: () => ({ url: "http://127.0.0.1:1", token: "tok" }),
+    });
+    const tg = createMockTelegramFetch();
+    const router = createChannelRouter(
+      { store, harness: compactHarness, threads, paths },
+      { fetchImpl: tg.fetchImpl },
+    );
+    cleanups.push(async () => {
+      await router.stop();
+      await threads.shutdown();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    store.createAgent({ slug: "coder", name: "Coder", defaultHarness: "supported" });
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_BOT_TOKEN", "good-token");
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_ALLOWED_USER_IDS", "42");
+    await router.connect({ platform: "telegram", agentSlug: "coder" });
+
+    // Telegram menu registers /compact
+    const menuCall = tg.calls.find((c) => c.method === "setMyCommands");
+    expect(menuCall?.body.commands).toEqual(
+      expect.arrayContaining([expect.objectContaining({ command: "compact" })]),
+    );
+
+    const send = (id: number, text: string, threadId?: number) =>
+      tg.pushUpdate({
+        update_id: id,
+        message: {
+          message_id: id,
+          ...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+          chat: { id: 42, type: "private" },
+          from: { id: 42, is_bot: false, first_name: "Alice" },
+          date: 4000 + id,
+          text,
+        },
+      });
+    const messagesFor = (threadId?: number) =>
+      tg.calls
+        .filter(
+          (call) =>
+            call.method === "sendRichMessage" &&
+            (threadId === undefined
+              ? call.body.message_thread_id === undefined
+              : call.body.message_thread_id === threadId),
+        )
+        .map(richMarkdown);
+
+    // 1. No active thread in chat yet
+    send(1, "/compact");
+    await waitFor(() => messagesFor().includes("No active thread in this chat yet."));
+
+    // 2. Supported harness compacts idle thread and reports token reduction
+    send(2, "hello");
+    await waitFor(() => messagesFor().includes("ok:hello"));
+    send(3, "/compact");
+    await waitFor(() =>
+      messagesFor().some((m) => m?.includes("Compacted thread") && m.includes("8000 → 1500")),
+    );
+    expect(compactCalls).toBe(1);
+
+    // 3. Busy thread refuses compaction cleanly
+    send(4, "hang");
+    await waitFor(() => {
+      const route = store.listChannelConnections("coder")[0];
+      return Boolean(route);
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    send(5, "/compact");
+    await waitFor(() => messagesFor().some((m) => m?.includes("Failed to compact:")));
+    expect(compactCalls).toBe(1);
+
+    // 4. Unsupported harness returns reason without opening a session
+    send(6, "/new unsupported", 91);
+    await waitFor(() => messagesFor(91).some((m) => m?.includes("Started new thread")));
+    send(7, "/compact", 91);
+    await waitFor(() =>
+      messagesFor(91).some(
+        (m) =>
+          m?.includes("not supported on harness `unsupported`") &&
+          m.includes("No verified compaction boundary."),
+      ),
+    );
+    expect(openedUnsupported).toBe(0);
+  });
 });
