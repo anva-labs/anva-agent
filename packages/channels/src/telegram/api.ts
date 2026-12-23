@@ -215,12 +215,14 @@ export class TelegramApi {
     readonly chatId: string;
     readonly messageThreadId?: string;
     readonly text: string;
+    readonly disableNotification?: boolean;
   }): Promise<TelegramMessage> {
     const threadNum = toThreadIdParam(params.messageThreadId);
     return this.callJson<TelegramMessage>("sendMessage", {
       chat_id: params.chatId,
       text: params.text,
       ...(threadNum !== undefined ? { message_thread_id: threadNum } : {}),
+      ...(params.disableNotification ? { disable_notification: true } : {}),
     });
   }
 
