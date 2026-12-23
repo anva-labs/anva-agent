@@ -550,4 +550,93 @@ describe("@anva/cli", () => {
     );
     expect(disconnectRes.exitCode).toBe(0);
   });
+
+  it("supports automation enable/disable, rejects stray update args, and supports preflight-only test", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-cli-auto-"));
+    const app = createAnvaApp({
+      home,
+      port: 0,
+      harness: createMockHarness(),
+    });
+    await app.start();
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    const env = { ANVA_HOME: home };
+    const agentRes = await runCli(
+      ["agent", "create", "ops", "--name", "Ops", "--harness", "mock"],
+      env,
+    );
+    expect(agentRes.exitCode, agentRes.stderr).toBe(0);
+
+    // Help documents preflight JSON contract
+    const createHelp = await runCli(["automation", "create", "--help"], env);
+    expect(createHelp.exitCode).toBe(0);
+    expect(createHelp.stdout).toContain("runAgent");
+
+    // Create with --script and --prompt shows preflight-only tip
+    const created = await runCli(
+      [
+        "automation",
+        "create",
+        "--agent",
+        "ops",
+        "--name",
+        "Check",
+        "--cron",
+        "0 9 * * *",
+        "--script",
+        `echo '{"runAgent": true, "context": "hi"}'`,
+        "--prompt",
+        "Run check",
+      ],
+      env,
+    );
+    expect(created.exitCode, created.stderr).toBe(0);
+    expect(created.stdout).toContain("enabled");
+    expect(created.stdout).toContain("--preflight-only");
+
+    const idMatch = /\((au_[a-z0-9]+)/.exec(created.stdout);
+    expect(idMatch?.[1]).toBeTruthy();
+    const autoId = idMatch![1]!;
+
+    // Stray positional argument like `--enabled false` is rejected instead of silently keeping enabled
+    const strayUpdate = await runCli(["automation", "update", autoId, "--enabled", "false"], env);
+    expect(strayUpdate.exitCode).toBe(1);
+    expect(strayUpdate.stderr).toContain("error: invalid_args");
+    expect(strayUpdate.stderr).toContain("disable");
+
+    // Conflicting --enabled and --disabled is rejected
+    const conflictUpdate = await runCli(
+      ["automation", "update", autoId, "--enabled", "--disabled"],
+      env,
+    );
+    expect(conflictUpdate.exitCode).toBe(1);
+    expect(conflictUpdate.stderr).toContain("error: invalid_args");
+
+    // Kebab-case flag --timeout-ms works and update echoes updated state
+    const validUpdate = await runCli(["automation", "update", autoId, "--timeout-ms", "5000"], env);
+    expect(validUpdate.exitCode, validUpdate.stderr).toBe(0);
+    expect(validUpdate.stdout).toContain("enabled");
+
+    // Dedicated disable / enable subcommands
+    const disableRes = await runCli(["automation", "disable", autoId], env);
+    expect(disableRes.exitCode, disableRes.stderr).toBe(0);
+    expect(disableRes.stdout).toContain("disabled");
+    expect(app.store.getAutomation(autoId)?.enabled).toBe(false);
+
+    const enableRes = await runCli(["automation", "enable", autoId], env);
+    expect(enableRes.exitCode, enableRes.stderr).toBe(0);
+    expect(enableRes.stdout).toContain("enabled");
+    expect(app.store.getAutomation(autoId)?.enabled).toBe(true);
+
+    // Preflight-only test validates script without invoking agent
+    const preflightRes = await runCli(["automation", "test", autoId, "--preflight-only"], env);
+    expect(preflightRes.exitCode, preflightRes.stderr).toBe(0);
+    expect(preflightRes.stdout).toContain("preflight-only");
+    expect(preflightRes.stdout).toContain("status=succeeded");
+    expect(preflightRes.stdout).not.toContain("thread=");
+  });
 });

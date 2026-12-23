@@ -80,6 +80,10 @@ const createAutomationSchema = z.object({
 
 const updateAutomationSchema = createAutomationSchema.omit({ agent: true }).partial();
 
+const testAutomationSchema = z.object({
+  preflightOnly: z.boolean().optional(),
+});
+
 const connectChannelSchema = z.object({
   platform: z.string().min(1),
   agent: z.string().min(1),
@@ -465,7 +469,9 @@ export function createApiApp(deps: ApiDeps): Hono {
 
   app.post("/v1/automations/:id/test", async (c) => {
     const id = c.req.param("id");
-    const run = await deps.automations.test(id);
+    const rawBody = await readOptionalJsonBody(c);
+    const body = rawBody !== undefined ? parseBody(testAutomationSchema, rawBody) : undefined;
+    const run = await deps.automations.test(id, { preflightOnly: body?.preflightOnly });
     return c.json({ run });
   });
 

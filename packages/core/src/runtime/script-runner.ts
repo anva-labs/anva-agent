@@ -132,6 +132,9 @@ export function runPreflightScript(options: ScriptExecOptions): Promise<ScriptEx
   });
 }
 
+const PREFLIGHT_CONTRACT_HINT =
+  'Last non-empty stdout line must be JSON like {"runAgent": true, "context": "..."} or {"runAgent": false}.';
+
 export function parsePreflightJson(stdout: string): PreflightOutcome {
   const lines = stdout
     .split(/\r?\n/)
@@ -141,7 +144,7 @@ export function parsePreflightJson(stdout: string): PreflightOutcome {
   if (!lastLine) {
     throw new AnvaError(
       "preflight_invalid_json",
-      'Preflight script produced no output; last non-empty stdout line must be {"runAgent": boolean, "context"?: ...}.',
+      `Preflight script produced no output. ${PREFLIGHT_CONTRACT_HINT}`,
     );
   }
 
@@ -151,21 +154,21 @@ export function parsePreflightJson(stdout: string): PreflightOutcome {
   } catch {
     throw new AnvaError(
       "preflight_invalid_json",
-      `Preflight script last stdout line is not valid JSON: ${lastLine.slice(0, 120)}`,
+      `Preflight script last stdout line is not valid JSON: ${lastLine.slice(0, 120)}. ${PREFLIGHT_CONTRACT_HINT}`,
     );
   }
 
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new AnvaError(
       "preflight_invalid_json",
-      'Preflight script JSON must be an object with boolean "runAgent".',
+      `Preflight script JSON must be an object with boolean "runAgent". ${PREFLIGHT_CONTRACT_HINT}`,
     );
   }
   const obj = parsed as Record<string, unknown>;
   if (typeof obj.runAgent !== "boolean") {
     throw new AnvaError(
       "preflight_invalid_json",
-      'Preflight script JSON requires a boolean "runAgent" field.',
+      `Preflight script JSON requires a boolean "runAgent" field. ${PREFLIGHT_CONTRACT_HINT}`,
     );
   }
   return {
