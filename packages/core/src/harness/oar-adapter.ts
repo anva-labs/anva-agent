@@ -88,6 +88,16 @@ export interface HarnessContextUsage {
   readonly percent: number | null;
 }
 
+export type HarnessManualCompaction =
+  | { readonly kind: "supported"; readonly activeTurn: "reject" | "queue" }
+  | { readonly kind: "unsupported"; readonly reason: string };
+
+export type HarnessCompactResult =
+  | { readonly kind: "completed" }
+  | { readonly kind: "aborted" }
+  | { readonly kind: "unsupported"; readonly reason: string }
+  | { readonly kind: "failed"; readonly code: string; readonly reason: string };
+
 export interface HarnessInputImage {
   readonly path: string;
   readonly mediaType?: string;
@@ -105,6 +115,7 @@ export interface HarnessSessionHandle {
     deliverWhen?: HarnessDeliverWhen,
   ): Promise<HarnessDeliverLanded>;
   abort(): Promise<void>;
+  compact?(): Promise<HarnessCompactResult>;
   dispose(): Promise<void>;
   contextUsage(): HarnessContextUsage | null;
   activeModel(): string | null;
@@ -114,6 +125,7 @@ export interface HarnessSessionHandle {
 export interface HarnessAdapter {
   has(harnessId: string): boolean;
   refusesEnv(harnessId: string): boolean;
+  manualCompaction?(harnessId: string): HarnessManualCompaction | undefined;
   catalog(): Promise<HarnessStatus[]>;
   probe(harnessId: string): Promise<HarnessStatus>;
   models(harnessId: string, cwd?: string): Promise<HarnessModelList>;
@@ -293,6 +305,10 @@ export function createOarHarnessAdapter(
       return rt ? "env" in (rt.refusedSessionOptions ?? {}) : false;
     },
 
+    manualCompaction(harnessId: string): HarnessManualCompaction | undefined {
+      return registry.get(harnessId)?.manualCompaction;
+    },
+
     async catalog(): Promise<HarnessStatus[]> {
       const runtimes = registry.list().map(selectRuntime);
       return Promise.all(runtimes.map((runtime) => probeRuntime(runtime)));
@@ -436,6 +452,31 @@ export function createOarHarnessAdapter(
 
         async abort(): Promise<void> {
           await session.abort();
+        },
+
+        async compact(): Promise<HarnessCompactResult> {
+          if (!session.compact) {
+            const declared = runtime.manualCompaction;
+            return {
+              kind: "unsupported",
+              reason:
+                declared?.kind === "unsupported"
+                  ? declared.reason
+                  : `Harness "${options.harness}" does not support manual compaction.`,
+            };
+          }
+          const outcome = await session.compact();
+          if (outcome.kind === "completed") {
+            return { kind: "completed" };
+          }
+          if (outcome.kind === "aborted") {
+            return { kind: "aborted" };
+          }
+          return {
+            kind: "failed",
+            code: outcome.code,
+            reason: outcome.reason,
+          };
         },
 
         async dispose(): Promise<void> {

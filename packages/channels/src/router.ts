@@ -37,7 +37,7 @@ interface ActiveConnection {
   readonly channel: TelegramChannel;
 }
 
-const SLASH_COMMANDS = new Set(["new", "stop", "model", "status", "usage"]);
+const SLASH_COMMANDS = new Set(["new", "stop", "model", "status", "usage", "compact"]);
 
 const HARNESS_CLI_ALIASES = new Map([
   ["agy", "antigravity"],
@@ -51,6 +51,7 @@ const TELEGRAM_COMMANDS = [
   { command: "model", description: "List or switch model on the current harness" },
   { command: "status", description: "Show thread harness, model, and context usage" },
   { command: "usage", description: "Show harness auth status and quota windows" },
+  { command: "compact", description: "Compact thread context (when supported by harness)" },
 ] as const;
 
 function parseRawTarget(target: string): OutboundTarget {
@@ -368,6 +369,58 @@ export function createChannelRouter(
       return;
     }
 
+    if (command === "compact") {
+      if (!boundThread) {
+        await channel.sendText(target, "No active thread in this chat yet.");
+        return;
+      }
+      await channel.api
+        .sendChatAction({
+          chatId: target.externalChatId,
+          messageThreadId: target.externalThreadId || undefined,
+          action: "typing",
+        })
+        .catch(() => {});
+      try {
+        const res = await threads.compactThread(boundThread.id);
+        if (res.kind === "completed") {
+          const beforeTokens = res.before?.tokens;
+          const afterTokens = res.after?.tokens;
+          const delta =
+            beforeTokens !== null &&
+            beforeTokens !== undefined &&
+            afterTokens !== null &&
+            afterTokens !== undefined
+              ? ` (context: ${beforeTokens} → ${afterTokens})`
+              : "";
+          await channel.sendText(
+            target,
+            `Compacted thread \`${boundThread.id}\` (harness=${boundThread.harness})${delta}.`,
+          );
+          return;
+        }
+        if (res.kind === "unsupported") {
+          await channel.sendText(
+            target,
+            `\`/compact\` is not supported on harness \`${boundThread.harness}\`: ${res.reason}`,
+          );
+          return;
+        }
+        if (res.kind === "aborted") {
+          await channel.sendText(target, `Compaction was aborted on thread \`${boundThread.id}\`.`);
+          return;
+        }
+        await channel.sendText(
+          target,
+          `Failed to compact thread \`${boundThread.id}\` (${res.code}): ${res.reason}`,
+        );
+      } catch (error) {
+        const msg = error instanceof AnvaError ? error.next : String(error);
+        await channel.sendText(target, `Failed to compact: ${msg}`);
+      }
+      return;
+    }
+
     if (command === "usage") {
       const targetHarness = boundThread?.harness ?? agent.defaultHarness;
       const status = await harness.probe(targetHarness);
@@ -631,6 +684,7 @@ export function createChannelRouter(
           continue;
         }
         const channel = createTelegramAdapter(conn, token);
+        await channel.api.setMyCommands(TELEGRAM_COMMANDS).catch(() => {});
         active.set(conn.id, { connection: conn, channel });
         await channel.start();
       }
