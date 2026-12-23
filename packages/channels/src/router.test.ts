@@ -1215,4 +1215,332 @@ describe("ChannelRouter + TelegramChannel", () => {
     expect(store.getThread(freshRoute.threadId)?.harness).toBe("mock");
     expect(store.getThread(freshRoute.threadId)?.model).toBe("mock-2");
   });
+
+  it("sends a single live reply when concurrent messages arrive on a cold thread", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-cold-race-test-"));
+    const paths = resolveAnvaPaths(home);
+    const store = new AnvaStore(paths.db);
+    const deliveredTexts: string[] = [];
+    const finishTurn = Promise.withResolvers<void>();
+    let running = false;
+
+    const slowOpenHarness: HarnessAdapter = {
+      has: (id) => id === "slow",
+      refusesEnv: () => false,
+      catalog: () => Promise.resolve([]),
+      probe: () =>
+        Promise.resolve({
+          id: "slow",
+          name: "Slow",
+          installed: true,
+          noEnv: false,
+          auth: { kind: "signed_in" },
+        }),
+      models: () => Promise.resolve({ kind: "ok", models: [] }),
+      open: async (_options, callbacks) => {
+        // Simulate cold session startup delay so concurrent updates arrive before running=true.
+        await new Promise((r) => setTimeout(r, 40));
+        return {
+          id: "slow-sess-1",
+          noEnv: false,
+          supportsImages: true,
+          deliver: (text) => {
+            deliveredTexts.push(text);
+            if (running) {
+              // Intentionally return "prompted" on a busy turn to verify ThreadManager suppresses duplicates anyway.
+              return Promise.resolve("prompted");
+            }
+            running = true;
+            void finishTurn.promise.then(() => {
+              callbacks.onTextDelta("Progress update.");
+              callbacks.onToolCallStarted?.("read");
+              running = false;
+              callbacks.onTextDelta("Single final answer.");
+              callbacks.onTurnEnded({ kind: "completed" });
+            });
+            return Promise.resolve("prompted");
+          },
+          abort: () => Promise.resolve(),
+          dispose: () => Promise.resolve(),
+          contextUsage: () => null,
+          activeModel: () => "slow-1",
+          isRunning: () => running,
+        };
+      },
+    };
+
+    const threads = new ThreadManager({
+      store,
+      harness: slowOpenHarness,
+      paths,
+      getApiConfig: () => ({ url: "http://127.0.0.1:1", token: "tok" }),
+    });
+    const tg = createMockTelegramFetch();
+    const router = createChannelRouter(
+      { store, harness: slowOpenHarness, threads, paths },
+      { fetchImpl: tg.fetchImpl, toolFlushThrottleMs: 0 },
+    );
+    cleanups.push(async () => {
+      await router.stop();
+      await threads.shutdown();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    store.createAgent({ slug: "coder", name: "Coder", defaultHarness: "slow" });
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_BOT_TOKEN", "good-token");
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_ALLOWED_USER_IDS", "42");
+    const conn = await router.connect({ platform: "telegram", agentSlug: "coder" });
+
+    for (const [id, text] of [
+      [101, "first"],
+      [102, "second"],
+      [103, "third"],
+    ] as const) {
+      tg.pushUpdate({
+        update_id: id,
+        message: {
+          message_id: id,
+          chat: { id: 42, type: "private" },
+          from: { id: 42, is_bot: false, first_name: "Alice" },
+          date: 4000 + id,
+          text,
+        },
+      });
+    }
+
+    await waitFor(() => deliveredTexts.length === 3);
+    finishTurn.resolve();
+    await waitFor(() => tg.calls.some((c) => richMarkdown(c) === "Single final answer."));
+    await new Promise((r) => setTimeout(r, 50));
+
+    const richTexts = tg.calls.filter((c) => c.method === "sendRichMessage").map(richMarkdown);
+    expect(deliveredTexts).toEqual(["first", "second", "third"]);
+    expect(richTexts.filter((t) => t === "Single final answer.")).toHaveLength(1);
+    expect(richTexts.filter((t) => t === "Progress update.")).toHaveLength(1);
+
+    const eyeReactions = tg.calls.filter(
+      (c) =>
+        c.method === "setMessageReaction" &&
+        Array.isArray(c.body.reaction) &&
+        (c.body.reaction[0] as { emoji?: string } | undefined)?.emoji === "👀",
+    );
+    expect(eyeReactions).toHaveLength(1);
+
+    const toolMessages = tg.calls.filter(
+      (c) =>
+        c.method === "sendMessage" &&
+        typeof c.body.text === "string" &&
+        c.body.text.startsWith("🔧"),
+    );
+    expect(toolMessages).toHaveLength(1);
+
+    const route = store.getChannelRoute(conn.id, "42", "")!;
+    const assistantMsgs = store.listMessages(route.threadId).filter((m) => m.role === "assistant");
+    expect(assistantMsgs).toHaveLength(1);
+  });
+
+  it("does not duplicate replies when a follow-up is steered into a queued turn", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-queued-steer-test-"));
+    const paths = resolveAnvaPaths(home);
+    const store = new AnvaStore(paths.db);
+    const finishTurn1 = Promise.withResolvers<void>();
+    const finishTurn2 = Promise.withResolvers<void>();
+    let activeTurn = 0;
+    let callbacksRef: HarnessSessionCallbacks | null = null;
+    const deliveredTexts: string[] = [];
+
+    const stagedHarness: HarnessAdapter = {
+      has: (id) => id === "staged",
+      refusesEnv: () => false,
+      catalog: () => Promise.resolve([]),
+      probe: () =>
+        Promise.resolve({
+          id: "staged",
+          name: "Staged",
+          installed: true,
+          noEnv: false,
+          auth: { kind: "signed_in" },
+        }),
+      models: () => Promise.resolve({ kind: "ok", models: [] }),
+      open: (_options, callbacks) => {
+        callbacksRef = callbacks;
+        return Promise.resolve({
+          id: "staged-sess-1",
+          noEnv: false,
+          supportsImages: false,
+          deliver: (text) => {
+            deliveredTexts.push(text);
+            if (text === "turn-1") {
+              activeTurn = 1;
+              void finishTurn1.promise.then(() => {
+                callbacks.onTextDelta("reply-1");
+                callbacks.onTurnEnded({ kind: "completed" });
+                activeTurn = 2;
+              });
+              return Promise.resolve("prompted");
+            }
+            if (text === "turn-2-queued") {
+              return Promise.resolve("queued");
+            }
+            return Promise.resolve("steered");
+          },
+          abort: () => Promise.resolve(),
+          dispose: () => Promise.resolve(),
+          contextUsage: () => null,
+          activeModel: () => "staged-1",
+          isRunning: () => activeTurn > 0,
+        });
+      },
+    };
+
+    const threads = new ThreadManager({
+      store,
+      harness: stagedHarness,
+      paths,
+      getApiConfig: () => ({ url: "http://127.0.0.1:1", token: "tok" }),
+    });
+    const tg = createMockTelegramFetch();
+    const router = createChannelRouter(
+      { store, harness: stagedHarness, threads, paths },
+      { fetchImpl: tg.fetchImpl },
+    );
+    cleanups.push(async () => {
+      await router.stop();
+      await threads.shutdown();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    store.createAgent({ slug: "coder", name: "Coder", defaultHarness: "staged" });
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_BOT_TOKEN", "good-token");
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_ALLOWED_USER_IDS", "42");
+    await router.connect({ platform: "telegram", agentSlug: "coder" });
+
+    const send = (id: number, text: string) =>
+      tg.pushUpdate({
+        update_id: id,
+        message: {
+          message_id: id,
+          chat: { id: 42, type: "private" },
+          from: { id: 42, is_bot: false, first_name: "Alice" },
+          date: 5000 + id,
+          text,
+        },
+      });
+    const richTexts = () =>
+      tg.calls.filter((c) => c.method === "sendRichMessage").map(richMarkdown);
+
+    send(1, "turn-1");
+    await waitFor(() => deliveredTexts.includes("turn-1"));
+    send(2, "turn-2-queued");
+    await waitFor(() => richTexts().includes("⏳ Queued for the next turn."));
+
+    finishTurn1.resolve();
+    await waitFor(() => richTexts().includes("reply-1"));
+
+    send(3, "turn-2-steered");
+    await waitFor(() => deliveredTexts.includes("turn-2-steered"));
+    await waitFor(() => richTexts().includes("⏩ Steered into the current turn."));
+
+    finishTurn2.resolve();
+    activeTurn = 0;
+    callbacksRef!.onTextDelta("reply-2");
+    callbacksRef!.onTurnEnded({ kind: "completed" });
+    await waitFor(() => richTexts().includes("reply-2"));
+    await new Promise((r) => setTimeout(r, 50));
+
+    expect(richTexts().filter((t) => t === "reply-1")).toHaveLength(1);
+    expect(richTexts().filter((t) => t === "reply-2")).toHaveLength(1);
+  });
+
+  it("coalesces Telegram media_group_id album updates into a single inbound turn", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-album-test-"));
+    const paths = resolveAnvaPaths(home);
+    const store = new AnvaStore(paths.db);
+    const { harness, delivered } = createFakeHarness();
+    const threads = new ThreadManager({
+      store,
+      harness,
+      paths,
+      getApiConfig: () => ({ url: "http://127.0.0.1:1", token: "tok" }),
+    });
+    const tg = createMockTelegramFetch();
+    const router = createChannelRouter(
+      { store, harness, threads, paths },
+      { fetchImpl: tg.fetchImpl, mediaGroupDebounceMs: 30 },
+    );
+    cleanups.push(async () => {
+      await router.stop();
+      await threads.shutdown();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    store.createAgent({ slug: "coder", name: "Coder", defaultHarness: "mock" });
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_BOT_TOKEN", "good-token");
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_ALLOWED_USER_IDS", "42");
+    await router.connect({ platform: "telegram", agentSlug: "coder" });
+
+    tg.pushUpdate({
+      update_id: 201,
+      message: {
+        message_id: 201,
+        media_group_id: "album-99",
+        chat: { id: 42, type: "private" },
+        from: { id: 42, is_bot: false, first_name: "Alice" },
+        date: 6001,
+        caption: "check these 3 photos",
+        photo: [{ file_id: "album_photo_1", width: 100, height: 100 }],
+      },
+    });
+    tg.pushUpdate({
+      update_id: 202,
+      message: {
+        message_id: 202,
+        media_group_id: "album-99",
+        chat: { id: 42, type: "private" },
+        from: { id: 42, is_bot: false, first_name: "Alice" },
+        date: 6001,
+        photo: [{ file_id: "album_photo_2", width: 100, height: 100 }],
+      },
+    });
+    tg.pushUpdate({
+      update_id: 203,
+      message: {
+        message_id: 203,
+        media_group_id: "album-99",
+        chat: { id: 42, type: "private" },
+        from: { id: 42, is_bot: false, first_name: "Alice" },
+        date: 6001,
+        photo: [{ file_id: "album_photo_3", width: 100, height: 100 }],
+      },
+    });
+
+    await waitFor(() =>
+      tg.calls.some((c) => richMarkdown(c)?.includes("echo[mock-1]:check these 3 photos")),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]?.text).toContain("check these 3 photos");
+    expect(delivered[0]?.images).toHaveLength(3);
+    expect(delivered[0]?.images?.map((img) => img.path)).toEqual([
+      expect.stringContaining("201-photo-201.jpg"),
+      expect.stringContaining("202-photo-202.jpg"),
+      expect.stringContaining("203-photo-203.jpg"),
+    ]);
+
+    const richTexts = tg.calls.filter((c) => c.method === "sendRichMessage").map(richMarkdown);
+    expect(richTexts).toHaveLength(1);
+    expect(
+      tg.calls.filter(
+        (c) =>
+          c.method === "setMessageReaction" &&
+          c.body.message_id === 201 &&
+          Array.isArray(c.body.reaction) &&
+          (c.body.reaction[0] as { emoji?: string } | undefined)?.emoji === "👀",
+      ),
+    ).toHaveLength(1);
+  });
 });

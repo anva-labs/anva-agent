@@ -16,6 +16,7 @@ export interface TelegramChannelOptions {
   readonly pollTimeoutSec?: number;
   readonly typingIntervalMs?: number;
   readonly toolFlushThrottleMs?: number;
+  readonly mediaGroupDebounceMs?: number;
   readonly apiBaseUrl?: string;
   readonly fetchImpl?: typeof fetch;
   readonly authorizeInbound?: (senderId: string, text: string) => InboundAuthDecision;
@@ -25,9 +26,40 @@ export interface TelegramChannelOptions {
 
 const DEFAULT_TYPING_INTERVAL_MS = 4500;
 const DEFAULT_TOOL_FLUSH_THROTTLE_MS = 500;
+const DEFAULT_MEDIA_GROUP_DEBOUNCE_MS = 350;
 const TELEGRAM_CAPTION_LIMIT = 1000;
 const TELEGRAM_TOOL_TRACE_LIMIT = 3900;
 const MAX_BACKOFF_MS = 30_000;
+
+interface PendingMediaGroup {
+  readonly items: InboundMessage[];
+  pendingDownloads: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+function mergeMediaGroupMessages(items: readonly InboundMessage[]): InboundMessage {
+  const sorted = [...items].sort((a, b) => Number(a.messageId) - Number(b.messageId));
+  const first = sorted[0]!;
+  const text = sorted
+    .map((item) => item.text)
+    .filter(Boolean)
+    .join("\n\n");
+  const attachments = sorted.flatMap((item) => item.attachments);
+  const reply = sorted.find((item) => item.reply)?.reply;
+  return {
+    connectionId: first.connectionId,
+    platform: first.platform,
+    externalChatId: first.externalChatId,
+    externalThreadId: first.externalThreadId,
+    senderId: first.senderId,
+    senderName: first.senderName,
+    messageId: first.messageId,
+    text,
+    ...(reply ? { reply } : {}),
+    attachments,
+    receivedAt: first.receivedAt,
+  };
+}
 
 function formatToolTrace(tools: readonly string[]): string {
   const joined = tools.join(" → ");
@@ -219,6 +251,7 @@ export class TelegramChannel {
   private readonly pollTimeoutSec: number;
   private readonly typingIntervalMs: number;
   private readonly toolFlushThrottleMs: number;
+  private readonly mediaGroupDebounceMs: number;
   private readonly authorizeInbound?: (senderId: string, text: string) => InboundAuthDecision;
   private readonly onMessage: (msg: InboundMessage) => void | Promise<void>;
   private readonly onError?: (error: unknown) => void;
@@ -229,6 +262,7 @@ export class TelegramChannel {
   private backoffResolve: (() => void) | null = null;
   private loopPromise: Promise<void> | null = null;
   private nextOffset: number | undefined;
+  private readonly pendingMediaGroups = new Map<string, PendingMediaGroup>();
 
   constructor(options: TelegramChannelOptions) {
     this.connectionId = options.connectionId;
@@ -236,6 +270,7 @@ export class TelegramChannel {
     this.pollTimeoutSec = options.pollTimeoutSec ?? 30;
     this.typingIntervalMs = options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
     this.toolFlushThrottleMs = options.toolFlushThrottleMs ?? DEFAULT_TOOL_FLUSH_THROTTLE_MS;
+    this.mediaGroupDebounceMs = options.mediaGroupDebounceMs ?? DEFAULT_MEDIA_GROUP_DEBOUNCE_MS;
     this.authorizeInbound = options.authorizeInbound;
     this.onMessage = options.onMessage;
     this.onError = options.onError;
@@ -271,6 +306,13 @@ export class TelegramChannel {
       this.backoffResolve = null;
       wake();
     }
+    for (const group of this.pendingMediaGroups.values()) {
+      if (group.timer) {
+        clearTimeout(group.timer);
+        group.timer = null;
+      }
+    }
+    this.pendingMediaGroups.clear();
     if (this.loopPromise) {
       await this.loopPromise;
       this.loopPromise = null;
@@ -511,6 +553,32 @@ export class TelegramChannel {
     });
   }
 
+  private async dispatchInbound(inbound: InboundMessage): Promise<void> {
+    try {
+      await this.onMessage(inbound);
+    } catch (error) {
+      this.onError?.(error);
+    }
+  }
+
+  private flushMediaGroup(groupKey: string): void {
+    const group = this.pendingMediaGroups.get(groupKey);
+    if (!group || group.pendingDownloads > 0) {
+      return;
+    }
+    if (group.timer) {
+      clearTimeout(group.timer);
+      group.timer = null;
+    }
+    this.pendingMediaGroups.delete(groupKey);
+    if (!this.running || group.items.length === 0) {
+      return;
+    }
+    const merged =
+      group.items.length === 1 ? group.items[0]! : mergeMediaGroupMessages(group.items);
+    void this.dispatchInbound(merged);
+  }
+
   private async handleUpdate(msg: TelegramMessage | undefined): Promise<void> {
     if (!msg || msg.chat.type !== "private" || msg.from?.is_bot) {
       return;
@@ -534,50 +602,86 @@ export class TelegramChannel {
       return;
     }
 
-    const rawAttachments = extractRawAttachments(msg);
-    const downloaded = await Promise.all(
-      rawAttachments.map(async (att): Promise<InboundAttachment> => {
-        try {
-          const info = await this.api.getFile(att.fileId);
-          if (!info.file_path) {
-            return att;
-          }
-          const fallbackExt = extname(info.file_path);
-          const baseName = sanitizeFileName(
-            att.fileName ?? `${att.kind}-${att.fileId}${fallbackExt}`,
-          );
-          const destPath = join(this.attachmentsDir, `${msg.message_id}-${baseName}`);
-          const localPath = await this.api.downloadFile(info.file_path, destPath);
-          return { ...att, localPath };
-        } catch (error) {
-          this.onError?.(error);
-          return att;
-        }
-      }),
-    );
-
-    if (!rawText && downloaded.length === 0) {
-      return;
+    const mediaGroupId = msg.media_group_id?.trim() || undefined;
+    const externalThreadId =
+      msg.message_thread_id !== undefined ? String(msg.message_thread_id) : "";
+    const groupKey = mediaGroupId ? `${msg.chat.id}:${externalThreadId}:${mediaGroupId}` : null;
+    let group: PendingMediaGroup | null = null;
+    if (groupKey) {
+      group = this.pendingMediaGroups.get(groupKey) ?? {
+        items: [],
+        pendingDownloads: 0,
+        timer: null,
+      };
+      if (group.timer) {
+        clearTimeout(group.timer);
+        group.timer = null;
+      }
+      group.pendingDownloads += 1;
+      this.pendingMediaGroups.set(groupKey, group);
     }
 
-    const inbound: InboundMessage = {
-      connectionId: this.connectionId,
-      platform: "telegram",
-      externalChatId: String(msg.chat.id),
-      externalThreadId: msg.message_thread_id !== undefined ? String(msg.message_thread_id) : "",
-      senderId,
-      senderName: msg.from?.username ? `@${msg.from.username}` : msg.from?.first_name,
-      messageId: String(msg.message_id),
-      text: rawText,
-      reply: extractReply(msg),
-      attachments: downloaded,
-      receivedAt: msg.date * 1000,
-    };
-
     try {
-      await this.onMessage(inbound);
-    } catch (error) {
-      this.onError?.(error);
+      const rawAttachments = extractRawAttachments(msg);
+      const downloaded = await Promise.all(
+        rawAttachments.map(async (att): Promise<InboundAttachment> => {
+          try {
+            const info = await this.api.getFile(att.fileId);
+            if (!info.file_path) {
+              return att;
+            }
+            const fallbackExt = extname(info.file_path);
+            const baseName = sanitizeFileName(
+              att.fileName ?? `${att.kind}-${att.fileId}${fallbackExt}`,
+            );
+            const destPath = join(this.attachmentsDir, `${msg.message_id}-${baseName}`);
+            const localPath = await this.api.downloadFile(info.file_path, destPath);
+            return { ...att, localPath };
+          } catch (error) {
+            this.onError?.(error);
+            return att;
+          }
+        }),
+      );
+
+      if (!rawText && downloaded.length === 0) {
+        return;
+      }
+
+      const inbound: InboundMessage = {
+        connectionId: this.connectionId,
+        platform: "telegram",
+        externalChatId: String(msg.chat.id),
+        externalThreadId,
+        senderId,
+        senderName: msg.from?.username ? `@${msg.from.username}` : msg.from?.first_name,
+        messageId: String(msg.message_id),
+        text: rawText,
+        reply: extractReply(msg),
+        attachments: downloaded,
+        receivedAt: msg.date * 1000,
+      };
+
+      if (group) {
+        group.items.push(inbound);
+        return;
+      }
+
+      await this.dispatchInbound(inbound);
+    } finally {
+      if (group && groupKey) {
+        group.pendingDownloads -= 1;
+        if (group.pendingDownloads === 0) {
+          if (group.items.length === 0) {
+            this.pendingMediaGroups.delete(groupKey);
+          } else if (this.running) {
+            group.timer = setTimeout(() => {
+              this.flushMediaGroup(groupKey);
+            }, this.mediaGroupDebounceMs);
+            group.timer.unref();
+          }
+        }
+      }
     }
   }
 }

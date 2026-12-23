@@ -705,6 +705,7 @@ export class ThreadManager {
       }
 
       const queued = !preArmed && session.turnInFlight && landed === "queued";
+      const mergedIntoActiveTurn = !preArmed && session.turnInFlight && !queued;
       if (!preArmed) {
         if (!session.turnInFlight) {
           this.beginActiveTurn(session, waiter, notifyParentThreadId);
@@ -715,7 +716,7 @@ export class ThreadManager {
           });
         } else {
           if (waiter) {
-            waiter.steered = landed === "steered";
+            waiter.steered = true;
             session.currentWaiters.push(waiter);
           }
           if (notifyParentThreadId && !session.notifyParentForTurn) {
@@ -727,7 +728,7 @@ export class ThreadManager {
         }
       }
       const turnSeq = queued ? null : session.currentTurnSeq;
-      onDelivered?.(landed);
+      onDelivered?.(mergedIntoActiveTurn ? "steered" : landed);
       return turnSeq;
     });
     session.deliverChain = run.then(
