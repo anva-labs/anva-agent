@@ -1701,4 +1701,158 @@ describe("ChannelRouter + TelegramChannel", () => {
     );
     expect(openedUnsupported).toBe(0);
   });
+
+  it("suppresses NO_REPLY sentinel on live channel segments, final replies, and persisted history", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-silent-reply-test-"));
+    const paths = resolveAnvaPaths(home);
+    const store = new AnvaStore(paths.db);
+
+    const silentHarness: HarnessAdapter = {
+      has: (id) => id === "silent",
+      refusesEnv: () => false,
+      catalog: () => Promise.resolve([]),
+      probe: () =>
+        Promise.resolve({
+          id: "silent",
+          name: "Silent",
+          installed: true,
+          noEnv: false,
+          auth: { kind: "signed_in" },
+        }),
+      models: () => Promise.resolve({ kind: "ok", models: [] }),
+      open: (_options, callbacks) => {
+        const handle: HarnessSessionHandle = {
+          id: "silent-sess-1",
+          noEnv: false,
+          supportsImages: false,
+          deliver: (text) => {
+            if (text === "only-silent") {
+              setTimeout(() => {
+                callbacks.onTextDelta("\n NO_REPLY \n");
+                callbacks.onTurnEnded({ kind: "completed" });
+              }, 10);
+            } else if (text === "silent-then-real") {
+              setTimeout(() => {
+                callbacks.onTextDelta("\nNO_REPLY\n");
+                callbacks.onToolCallStarted?.("read");
+              }, 10);
+              setTimeout(() => {
+                callbacks.onTextDelta("real answer");
+                callbacks.onTurnEnded({ kind: "completed" });
+              }, 30);
+            } else {
+              setTimeout(() => {
+                callbacks.onTextDelta("progress update");
+                callbacks.onToolCallStarted?.("read");
+              }, 10);
+              setTimeout(() => {
+                callbacks.onTextDelta("NO_REPLY");
+                callbacks.onTurnEnded({ kind: "completed" });
+              }, 30);
+            }
+            return Promise.resolve("prompted");
+          },
+          abort: () => Promise.resolve(),
+          dispose: () => Promise.resolve(),
+          contextUsage: () => null,
+          activeModel: () => "silent-1",
+          isRunning: () => false,
+        };
+        return Promise.resolve(handle);
+      },
+    };
+
+    const threads = new ThreadManager({
+      store,
+      harness: silentHarness,
+      paths,
+      getApiConfig: () => ({ url: "http://127.0.0.1:1", token: "tok" }),
+    });
+    const tg = createMockTelegramFetch();
+    const router = createChannelRouter(
+      { store, harness: silentHarness, threads, paths },
+      { fetchImpl: tg.fetchImpl, toolFlushThrottleMs: 0 },
+    );
+    cleanups.push(async () => {
+      await router.stop();
+      await threads.shutdown();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    store.createAgent({ slug: "coder", name: "Coder", defaultHarness: "silent" });
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_BOT_TOKEN", "good-token");
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_ALLOWED_USER_IDS", "42");
+    const conn = await router.connect({ platform: "telegram", agentSlug: "coder" });
+
+    const send = (id: number, text: string, threadId?: number) =>
+      tg.pushUpdate({
+        update_id: id,
+        message: {
+          message_id: id,
+          ...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+          chat: { id: 42, type: "private" },
+          from: { id: 42, is_bot: false, first_name: "Alice" },
+          date: 7000 + id,
+          text,
+        },
+      });
+    const messagesFor = (threadId?: number) =>
+      tg.calls
+        .filter(
+          (call) =>
+            call.method === "sendRichMessage" &&
+            (threadId === undefined
+              ? call.body.message_thread_id === undefined
+              : call.body.message_thread_id === threadId),
+        )
+        .map(richMarkdown);
+
+    // 1. Standalone NO_REPLY suppresses outbound message and assistant persistence
+    send(1, "only-silent", 101);
+    await waitFor(() =>
+      tg.calls.some(
+        (c) =>
+          c.method === "setMessageReaction" &&
+          c.body.message_id === 1 &&
+          Array.isArray(c.body.reaction) &&
+          c.body.reaction.length === 0,
+      ),
+    );
+    expect(messagesFor(101)).toEqual([]);
+    const route1 = store.getChannelRoute(conn.id, "42", "101")!;
+    expect(store.listMessages(route1.threadId).filter((m) => m.role === "assistant")).toEqual([]);
+
+    // 2. Pre-tool NO_REPLY followed by real answer drops sentinel from both channel and DB
+    send(2, "silent-then-real", 102);
+    await waitFor(() => messagesFor(102).includes("real answer"));
+    expect(messagesFor(102)).toEqual(["real answer"]);
+    const route2 = store.getChannelRoute(conn.id, "42", "102")!;
+    expect(
+      store
+        .listMessages(route2.threadId)
+        .filter((m) => m.role === "assistant")
+        .map((m) => m.content),
+    ).toEqual(["real answer"]);
+
+    // 3. Real progress followed by trailing NO_REPLY keeps progress and excludes sentinel from DB
+    send(3, "progress-then-silent", 103);
+    await waitFor(() =>
+      tg.calls.some(
+        (c) =>
+          c.method === "setMessageReaction" &&
+          c.body.message_id === 3 &&
+          Array.isArray(c.body.reaction) &&
+          c.body.reaction.length === 0,
+      ),
+    );
+    expect(messagesFor(103)).toEqual(["progress update"]);
+    const route3 = store.getChannelRoute(conn.id, "42", "103")!;
+    expect(
+      store
+        .listMessages(route3.threadId)
+        .filter((m) => m.role === "assistant")
+        .map((m) => m.content),
+    ).toEqual(["progress update"]);
+  });
 });

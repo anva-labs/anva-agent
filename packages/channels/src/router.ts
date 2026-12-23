@@ -13,6 +13,7 @@ import {
   type ChannelSendInput,
   type ChannelSendResult,
   type HarnessInputImage,
+  isSilentReply,
   loadAgentEnv,
   setAgentEnvVar,
   type ThreadRecord,
@@ -556,6 +557,10 @@ export function createChannelRouter(
       await feedback;
       const showedProgress = await segmentChain;
       if (res.async || res.steered) {
+        await live?.finish("");
+        return;
+      }
+      if (isSilentReply(res.reply)) {
         await live?.finish("");
         return;
       }

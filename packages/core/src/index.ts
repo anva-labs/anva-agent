@@ -11,6 +11,7 @@ export {
   formatAutomationContextPrompt,
   formatChannelAttachmentTag,
   formatChildNotificationsPrompt,
+  isSilentReply,
   wrapInlineSystemContext,
   type ChildCompletionNoticeSummary,
   type SystemPromptContext,
