@@ -27,6 +27,7 @@ export interface ChannelRouterOptions {
   readonly pollTimeoutSec?: number;
   readonly typingIntervalMs?: number;
   readonly toolFlushThrottleMs?: number;
+  readonly mediaGroupDebounceMs?: number;
   readonly onError?: (error: unknown) => void;
 }
 
@@ -149,6 +150,8 @@ export function createChannelRouter(
   options: ChannelRouterOptions = {},
 ): ChannelBridge {
   const active = new Map<string, ActiveConnection>();
+  const activeChannelThreads = new Map<string, number>();
+  const inboundDispatchChains = new Map<string, Promise<void>>();
   const pendingPairings = new Map<string, { readonly code: string; readonly expiresAt: number }>();
   const { store, harness, threads, paths } = ctx;
 
@@ -160,6 +163,7 @@ export function createChannelRouter(
       pollTimeoutSec: options.pollTimeoutSec,
       typingIntervalMs: options.typingIntervalMs,
       toolFlushThrottleMs: options.toolFlushThrottleMs,
+      mediaGroupDebounceMs: options.mediaGroupDebounceMs,
       apiBaseUrl: options.apiBaseUrl,
       fetchImpl: options.fetchImpl,
       authorizeInbound: (senderId, text) => {
@@ -437,12 +441,31 @@ export function createChannelRouter(
 
     const images = extractNativeImages(msg);
     const { channel } = entry;
-    const alreadyRunning = threads.getThreadRuntimeStatus(thread.id).running;
-    const live = alreadyRunning ? null : await channel.beginLiveReply(target, msg.messageId);
+    const prevDispatch = inboundDispatchChains.get(thread.id);
+    const dispatchReady = Promise.withResolvers<void>();
+    inboundDispatchChains.set(thread.id, dispatchReady.promise);
+    const releaseDispatch = () => {
+      dispatchReady.resolve();
+      if (inboundDispatchChains.get(thread.id) === dispatchReady.promise) {
+        inboundDispatchChains.delete(thread.id);
+      }
+    };
+
+    let counted = false;
+    let live: Awaited<ReturnType<TelegramChannel["beginLiveReply"]>> | null = null;
     let steered = false;
     let feedback: Promise<unknown> | undefined;
     let segmentChain: Promise<boolean> = Promise.resolve(false);
     try {
+      await prevDispatch;
+
+      const activeCount = activeChannelThreads.get(thread.id) ?? 0;
+      const alreadyRunning = threads.getThreadRuntimeStatus(thread.id).running;
+      const ownsLive = activeCount === 0 && !alreadyRunning;
+      activeChannelThreads.set(thread.id, activeCount + 1);
+      counted = true;
+
+      live = ownsLive ? await channel.beginLiveReply(target, msg.messageId) : null;
       const res = await threads.ask({
         threadId: thread.id,
         prompt,
@@ -450,6 +473,7 @@ export function createChannelRouter(
         source: "channel",
         ...(images.length > 0 ? { images } : {}),
         onDelivered: (landed) => {
+          releaseDispatch();
           if (landed === "prompted") {
             return;
           }
@@ -460,17 +484,19 @@ export function createChannelRouter(
           feedback = channel.sendText(target, text).catch((error) => options.onError?.(error));
         },
         onToolCall: (toolName) => {
-          if (!steered) {
-            live?.recordToolCall(toolName);
+          if (live && !steered) {
+            live.recordToolCall(toolName);
           }
         },
-        onTextSegment: (text) => {
-          if (!live || steered) {
-            return;
-          }
-          const sent = live.sendTextSegment(text);
-          segmentChain = segmentChain.then(async (earlierSent) => (await sent) || earlierSent);
-        },
+        onTextSegment: live
+          ? (text) => {
+              if (!live || steered) {
+                return;
+              }
+              const sent = live.sendTextSegment(text);
+              segmentChain = segmentChain.then(async (earlierSent) => (await sent) || earlierSent);
+            }
+          : undefined,
       });
 
       await feedback;
@@ -495,8 +521,18 @@ export function createChannelRouter(
       await feedback;
       if (live) {
         await live.fail(errMsg);
-      } else {
+      } else if (!steered) {
         await channel.sendText(target, `⚠️ ${errMsg}`);
+      }
+    } finally {
+      releaseDispatch();
+      if (counted) {
+        const remaining = (activeChannelThreads.get(thread.id) ?? 1) - 1;
+        if (remaining <= 0) {
+          activeChannelThreads.delete(thread.id);
+        } else {
+          activeChannelThreads.set(thread.id, remaining);
+        }
       }
     }
   }

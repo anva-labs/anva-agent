@@ -43,6 +43,7 @@ export interface TelegramMediaItem {
 export interface TelegramMessage {
   readonly message_id: number;
   readonly message_thread_id?: number;
+  readonly media_group_id?: string;
   readonly from?: TelegramUser;
   readonly chat: TelegramChat;
   readonly date: number;
