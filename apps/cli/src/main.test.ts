@@ -25,6 +25,10 @@ function createMockHarness(holdTurns?: Promise<void>): HarnessAdapter {
           installed: true,
           noEnv: false,
           auth: { kind: "signed_in", account: "local" },
+          usage: {
+            rateLimited: false,
+            windows: [{ label: "Gemini Models · Weekly Limit", usedRatio: 0.3 }],
+          },
         },
       ]),
     probe: () =>
@@ -638,5 +642,10 @@ describe("@anva/cli", () => {
     expect(preflightRes.stdout).toContain("preflight-only");
     expect(preflightRes.stdout).toContain("status=succeeded");
     expect(preflightRes.stdout).not.toContain("thread=");
+
+    // `anva harnesses` displays remaining quota explicitly as "% left"
+    const harnessesRes = await runCli(["harnesses"], env);
+    expect(harnessesRes.exitCode, harnessesRes.stderr).toBe(0);
+    expect(harnessesRes.stdout).toContain("Gemini Models · Weekly Limit: 70% left");
   });
 });

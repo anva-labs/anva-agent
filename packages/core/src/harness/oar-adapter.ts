@@ -158,6 +158,19 @@ function piAgentDir(): string {
   );
 }
 
+export function normalizeUsageWindowLabel(label: string): string {
+  const cleaned = label
+    .trim()
+    .replace(/(?:^|\s+)remaining$/iu, "")
+    .trim();
+  return cleaned || "Limit";
+}
+
+export function formatRemainingPercent(usedRatio: number): number {
+  const clamped = Math.min(1, Math.max(0, usedRatio));
+  return Math.min(100, Math.max(0, Math.round((1 - clamped) * 100)));
+}
+
 function createLocalPiRuntime(): Runtime {
   const base = createPiRuntime({ execution: "subprocess", command: "pi" });
   const wrap = (runtime: Runtime): Runtime => ({
@@ -241,7 +254,7 @@ export function createOarHarnessAdapter(
       rateLimited: usage.rateLimited,
       ...(usage.plan ? { plan: usage.plan } : {}),
       windows: usage.windows.map((w) => ({
-        label: w.label,
+        label: normalizeUsageWindowLabel(w.label),
         usedRatio: Math.min(1, Math.max(0, w.usedRatio)),
         ...(w.resetsAt ? { resetsAt: w.resetsAt } : {}),
       })),

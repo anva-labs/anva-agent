@@ -55,6 +55,8 @@ export type {
 } from "./channels/types.ts";
 export {
   createOarHarnessAdapter,
+  formatRemainingPercent,
+  normalizeUsageWindowLabel,
   type HarnessAdapter,
   type HarnessAuthState,
   type HarnessContextUsage,

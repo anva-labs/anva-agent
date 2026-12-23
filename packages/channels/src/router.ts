@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import {
   AnvaError,
   formatChannelAttachmentTag,
+  formatRemainingPercent,
   type AgentRecord,
   type ChannelBridge,
   type ChannelBridgeContext,
@@ -386,8 +387,8 @@ export function createChannelRouter(
           lines.push("Usage windows: (none reported)");
         } else {
           for (const w of status.usage.windows) {
-            const pct = Math.round(w.usedRatio * 100);
-            lines.push(`- ${w.label}: ${pct}%${w.resetsAt ? ` (resets ${w.resetsAt})` : ""}`);
+            const pct = formatRemainingPercent(w.usedRatio);
+            lines.push(`- ${w.label}: ${pct}% left${w.resetsAt ? ` (resets ${w.resetsAt})` : ""}`);
           }
         }
       } else {

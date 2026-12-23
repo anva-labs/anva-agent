@@ -4,6 +4,7 @@ import {
   AnvaError,
   type AskResult,
   createAnvaApp,
+  formatRemainingPercent,
   type HarnessStatus,
   validateSlug,
 } from "@anva/core";
@@ -71,7 +72,7 @@ export const harnessesCommand = defineCommand({
           ? `signed_in${h.auth.account ? ` (${h.auth.account})` : ""}`
           : h.auth.kind;
       const usage = h.usage?.windows
-        .map((w) => `${w.label}: ${Math.round(w.usedRatio * 100)}%`)
+        .map((w) => `${w.label}: ${formatRemainingPercent(w.usedRatio)}% left`)
         .join(", ");
       return `${h.id}\t${state}\tauth=${auth}${h.noEnv ? "\tnoEnv" : ""}${usage ? `\tusage=[${usage}]` : ""}`;
     });
