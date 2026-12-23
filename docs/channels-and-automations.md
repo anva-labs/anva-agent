@@ -73,6 +73,8 @@ Inside an active session, `<target>` defaults to `$ANVA_THREAD_ID`; explicitly p
 | `/status`        | Display the thread's harness, model, runtime state, and context usage               |
 | `/usage`         | Query harness auth status and subscription quota windows                            |
 
+You can specify a harness by its ID or CLI name, e.g. `/new agy` (`antigravity`), `/new droid` (`factory`), or `/new qodercli` (`qoder`).
+
 ---
 
 ## Script-first automations
