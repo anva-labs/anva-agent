@@ -1,0 +1,101 @@
+diff --git a/dist/runtimes/antigravity/environment.js b/dist/runtimes/antigravity/environment.js
+index 1063d83f4f2871c6cdf8d35e19ee15a2640b3f5b..c95ef9e3cfcfca74a2623849323977008eb897a0 100644
+--- a/dist/runtimes/antigravity/environment.js
++++ b/dist/runtimes/antigravity/environment.js
+@@ -1,7 +1,17 @@
++import { existsSync } from "node:fs";
++import path from "node:path";
++import { environmentHome } from "../../shared/environment-home.js";
+ import { environmentValue, sessionEnvironment } from "../../shared/environment.js";
+ /** Native env flag that suppresses agy's detached `--bg-updater` child (literal `"true"` only). */
+ export const ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV = "AGY_CLI_DISABLE_AUTO_UPDATE";
+ const SSH_ENV_KEYS = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"];
++export function antigravityUnifiedTokenPath(env, platform = process.platform) {
++    const geminiHome = environmentValue(env, "GEMINI_HOME", platform)?.trim();
++    if (geminiHome) {
++        return path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token-unified");
++    }
++    return path.join(environmentHome(env, platform), ".gemini", "antigravity-cli", "antigravity-oauth-token-unified");
++}
+ function hasEnvironmentKey(env, name, platform = process.platform) {
+     if (env === undefined) {
+         return false;
+@@ -16,13 +26,24 @@ function hasEnvironmentKey(env, name, platform = process.platform) {
+  * Default `AGY_CLI_DISABLE_AUTO_UPDATE="true"` on non-update Antigravity spawns
+  * unless the caller's overlay (including `null` removal) or inherited env
+  * already specifies it, matching case-insensitively on Windows.
++ * On headless Linux without SSH_* markers, also inject `SSH_CONNECTION="1"`
++ * when `antigravity-oauth-token-unified` exists so agy 1.6.2 loads the unified
++ * OAuth token file instead of reporting signed out.
+  */
+ export function antigravityEnvOverlay(overlay, inherited = process.env, platform = process.platform) {
+-    if (hasEnvironmentKey(overlay, ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV, platform)
+-        || hasEnvironmentKey(inherited, ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV, platform)) {
+-        return overlay;
++    let next = overlay;
++    if (!hasEnvironmentKey(overlay, ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV, platform)
++        && !hasEnvironmentKey(inherited, ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV, platform)) {
++        next = { ...next, [ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV]: "true" };
++    }
++    if (platform === "linux"
++        && !(overlay !== undefined && Object.hasOwn(overlay, "SSH_CONNECTION") && overlay.SSH_CONNECTION === null)) {
++        const resolved = sessionEnvironment(next, inherited, platform);
++        if (!hasAntigravitySshEnv(resolved, platform) && existsSync(antigravityUnifiedTokenPath(resolved, platform))) {
++            next = { ...next, SSH_CONNECTION: "1" };
++        }
+     }
+-    return { ...overlay, [ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV]: "true" };
++    return next;
+ }
+ /** Resolve an Antigravity child environment with the native auto-updater disabled by default. */
+ export function antigravityEnvironment(overlay, inherited = process.env, platform = process.platform) {
+diff --git a/dist/runtimes/antigravity/token-email.js b/dist/runtimes/antigravity/token-email.js
+index ef65466e0fa82669168cc8faea3e6a327783aa89..39cf000634a3273afb4de254587020c276e69294 100644
+--- a/dist/runtimes/antigravity/token-email.js
++++ b/dist/runtimes/antigravity/token-email.js
+@@ -4,6 +4,7 @@ import { environmentHome } from "../../shared/environment-home.js";
+ import { environmentValue } from "../../shared/environment.js";
+ import { runExecutable } from "../../shared/executable/index.js";
+ import { asRecord, parseJson } from "../../shared/json.js";
++import { antigravityUnifiedTokenPath, hasAntigravitySshEnv } from "./environment.js";
+ const DBUS_TIMEOUT_MS = 1000;
+ const OAUTH_METHODS = new Set(["oauth-personal", "oauth-business"]);
+ /**
+@@ -136,16 +137,30 @@ export async function isPlainTokenFileAuthoritative(env, probe = {}) {
+ }
+ /** Read-only email lookup from agy's plain token file when no OS keyring can shadow it. */
+ export async function readAntigravityTokenEmail(env, probe = {}) {
+-    if (!(await isPlainTokenFileAuthoritative(env, probe))) {
++    const platform = probe.platform ?? process.platform;
++    const sshMode = platform === "linux" && hasAntigravitySshEnv(env, platform);
++    if (!sshMode && !(await isPlainTokenFileAuthoritative(env, probe))) {
+         return undefined;
+     }
+-    const tokenFile = path.join(environmentHome(env), ".gemini", "antigravity-cli", "antigravity-oauth-token");
+-    try {
+-        return projectAntigravityTokenEmail(parseJson(await readFile(tokenFile, "utf8")));
+-    }
+-    catch {
+-        return undefined;
++    const geminiHome = environmentValue(env, "GEMINI_HOME", platform)?.trim();
++    const legacyFile = geminiHome
++        ? path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token")
++        : path.join(environmentHome(env, platform), ".gemini", "antigravity-cli", "antigravity-oauth-token");
++    const candidates = sshMode
++        ? [antigravityUnifiedTokenPath(env, platform), legacyFile]
++        : [legacyFile];
++    for (const tokenFile of candidates) {
++        try {
++            const email = projectAntigravityTokenEmail(parseJson(await readFile(tokenFile, "utf8")));
++            if (email !== undefined) {
++                return email;
++            }
++        }
++        catch {
++            // Try next candidate.
++        }
+     }
++    return undefined;
+ }
+ /** Remembered account from a remaining authoritative plain token file when signed out. */
+ export async function rememberedAntigravityAccount(env, probe = {}) {
