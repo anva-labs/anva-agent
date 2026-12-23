@@ -4,9 +4,9 @@ import { AnvaError } from "../errors.ts";
 import { loadAgentEnv } from "../home/env.ts";
 import type { AnvaPaths } from "../paths.ts";
 import {
-  NO_REPLY_SENTINEL,
   appendAutomationDeliveryNote,
   formatAutomationContextPrompt,
+  isSilentReply,
 } from "../prompts.ts";
 import type {
   AnvaStore,
@@ -619,7 +619,7 @@ export class AutomationEngine {
       return;
     }
     const trimmed = rawText.trim();
-    if (!trimmed || trimmed === NO_REPLY_SENTINEL) {
+    if (!trimmed || isSilentReply(trimmed)) {
       return;
     }
     const channels = this.getChannels();

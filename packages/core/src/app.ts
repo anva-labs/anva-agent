@@ -7,7 +7,7 @@ import { createApiApp } from "./api/server.ts";
 import type { ChannelBridge, ChannelBridgeFactory } from "./channels/types.ts";
 import { createOarHarnessAdapter, type HarnessAdapter } from "./harness/oar-adapter.ts";
 import { type AnvaPaths, resolveAnvaPaths } from "./paths.ts";
-import { NO_REPLY_SENTINEL } from "./prompts.ts";
+import { isSilentReply } from "./prompts.ts";
 import { AutomationEngine } from "./runtime/automation-engine.ts";
 import { HistoryIndex } from "./runtime/history-index.ts";
 import { ThreadManager } from "./runtime/thread-manager.ts";
@@ -147,7 +147,7 @@ export function createAnvaApp(options: CreateAnvaAppOptions = {}): AnvaApp {
     getApiConfig: () => ({ url: currentUrl, token }),
     onBackgroundReply: async ({ threadId, agentSlug, reply }) => {
       const trimmed = reply.trim();
-      if (!trimmed || trimmed === NO_REPLY_SENTINEL) {
+      if (!trimmed || isSilentReply(trimmed)) {
         return;
       }
       if (!channels || !store.getChannelRouteByThread(threadId)) {

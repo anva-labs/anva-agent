@@ -1,5 +1,10 @@
-/** Sentinel text indicating an automation reply should suppress channel delivery. */
+/** Sentinel text indicating a reply should suppress channel delivery. */
 export const NO_REPLY_SENTINEL = "NO_REPLY";
+
+/** True when text is the exact silent-reply sentinel (ignoring surrounding whitespace). */
+export function isSilentReply(text: string): boolean {
+  return text.trim() === NO_REPLY_SENTINEL;
+}
 
 /** Build the default PERSONA.md contents for a newly created agent. */
 export function buildDefaultPersonaMarkdown(name: string, customPersona?: string): string {

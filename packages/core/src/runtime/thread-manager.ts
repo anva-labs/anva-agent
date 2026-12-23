@@ -19,6 +19,7 @@ import {
   type ChildCompletionNoticeSummary,
   formatChildNotificationsPrompt,
   formatRecentBackgroundDeliveries,
+  isSilentReply,
   wrapInlineSystemContext,
 } from "../prompts.ts";
 import type { AnvaStore, ThreadRecord, ThreadSource, ThreadStatus } from "../store/db.ts";
@@ -672,7 +673,13 @@ export class ThreadManager {
   }
 
   private flushTextSegment(session: ActiveThread): void {
-    const segment = session.turnText.slice(session.textSegmentStart);
+    const start = session.textSegmentStart;
+    const segment = session.turnText.slice(start);
+    if (isSilentReply(segment)) {
+      session.turnText = session.turnText.slice(0, start);
+      session.textSegmentStart = start;
+      return;
+    }
     session.textSegmentStart = session.turnText.length;
     if (!segment.trim()) {
       return;
@@ -810,6 +817,9 @@ export class ThreadManager {
   private handleTurnEnded(session: ActiveThread, outcome: HarnessTurnEnd): void {
     const turnText = session.turnText;
     const reply = turnText.slice(session.textSegmentStart);
+    const persistedText = isSilentReply(reply)
+      ? turnText.slice(0, session.textSegmentStart).trimEnd()
+      : turnText;
     session.turnText = "";
     session.textSegmentStart = 0;
     const now = Date.now();
@@ -818,12 +828,12 @@ export class ThreadManager {
     const waiters = session.currentWaiters.splice(0, session.currentWaiters.length);
 
     let messageId = "";
-    if (turnText.length > 0) {
+    if (persistedText.length > 0) {
       const saved = this.store.insertMessage({
         agentSlug: session.agentSlug,
         threadId: session.threadId,
         role: "assistant",
-        content: turnText,
+        content: persistedText,
       });
       messageId = saved.id;
     }
