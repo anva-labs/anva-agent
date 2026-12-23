@@ -1,8 +1,13 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import {
+  createPiRuntime,
+  createRuntimeRegistry,
   defaultRuntimes,
   type DeliverWhen,
   type Event,
   type FailureClass,
+  type PlacementRequest,
   type Runtime,
   type RuntimeRegistry,
   type Session,
@@ -145,8 +150,40 @@ function extractVersion(raw: string | undefined): string | undefined {
   return /\d+(?:\.\d+)+/.exec(raw)?.[0] ?? raw;
 }
 
+function piAgentDir(): string {
+  return (
+    process.env.OAR_PI_AGENT_DIR ??
+    process.env.PI_CODING_AGENT_DIR ??
+    join(homedir(), ".pi", "agent")
+  );
+}
+
+function createLocalPiRuntime(): Runtime {
+  const base = createPiRuntime({ execution: "subprocess", command: "pi" });
+  const wrap = (runtime: Runtime): Runtime => ({
+    ...runtime,
+    listModels: (installation, options = {}) =>
+      runtime.listModels!(installation, {
+        ...options,
+        env: {
+          OAR_PI_AGENT_DIR: piAgentDir(),
+          ...options.env,
+        },
+      }),
+    withPlacement: (placement: PlacementRequest) => wrap(runtime.withPlacement(placement)),
+  });
+  return wrap(base);
+}
+
+function createAnvaRuntimeRegistry(): RuntimeRegistry {
+  const pi = createLocalPiRuntime();
+  return createRuntimeRegistry(
+    defaultRuntimes.list().map((runtime) => (runtime.id === "pi" ? pi : runtime)),
+  );
+}
+
 export function createOarHarnessAdapter(
-  registry: RuntimeRegistry = defaultRuntimes,
+  registry: RuntimeRegistry = createAnvaRuntimeRegistry(),
 ): HarnessAdapter {
   const getRuntime = (harnessId: string): Runtime => {
     const rt = registry.get(harnessId);
