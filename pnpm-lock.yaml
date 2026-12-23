@@ -197,6 +197,9 @@ overrides:
   vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
   vitest: 5.1.1
 
+patchedDependencies:
+  '@botiverse/oar@0.157.0': 627f4d40602765322256ec4df4662409fd103ecae20c9d46f404bfd495dc9775
+
 importers:
 
   .:
@@ -259,7 +262,7 @@ importers:
     dependencies:
       '@botiverse/oar':
         specifier: 0.157.0
-        version: 0.157.0(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        version: 0.157.0(patch_hash=627f4d40602765322256ec4df4662409fd103ecae20c9d46f404bfd495dc9775)(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@hono/node-server':
         specifier: 2.1.11
         version: 2.1.11(hono@4.13.21)
@@ -2368,7 +2371,7 @@ snapshots:
       - zod
     optional: true
 
-  '@botiverse/oar@0.157.0(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)':
+  '@botiverse/oar@0.157.0(patch_hash=627f4d40602765322256ec4df4662409fd103ecae20c9d46f404bfd495dc9775)(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)':
     dependencies:
       '@agentclientprotocol/sdk': 1.9.0(zod@4.6.7)
       cross-spawn: 7.1.2

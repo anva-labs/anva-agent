@@ -34,3 +34,5 @@ minimumReleaseAgeExclude:
 allowBuilds:
   "@google/genai": false
   protobufjs: false
+patchedDependencies:
+  "@botiverse/oar@0.157.0": patches/@botiverse__oar@0.157.0.patch
