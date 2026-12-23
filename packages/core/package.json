@@ -15,7 +15,7 @@
     "build": "tsrs -p tsconfig.build.json"
   },
   "dependencies": {
-    "@botiverse/oar": "0.130.1",
+    "@botiverse/oar": "0.157.0",
     "@hono/node-server": "2.1.11",
     "croner": "11.0.1",
     "hono": "4.13.21",
