@@ -81,6 +81,8 @@ You can specify a harness by its ID or CLI name, e.g. `/new agy` (`antigravity`)
 
 Automations run recurring (`cron`) or one-shot (`once`) schedules inside the daemon.
 
+`--once` accepts epoch milliseconds or an ISO timestamp. Timestamps with an explicit zone (`Z` or `±HH:MM`) are used as-is; naive timestamps are interpreted in `--timezone` (default `UTC`).
+
 ### Trigger modes
 
 - **Pure script** (`--script`, omit `--prompt`): Runs a shell command (`sh -c`) in `~/.anva/agents/<slug>/`. Non-empty stdout is delivered if a delivery target is configured.
