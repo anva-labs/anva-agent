@@ -1,10 +1,10 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRuntimeRegistry, type Runtime } from "@botiverse/oar";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import { type AnvaApp, createAnvaApp } from "./app.ts";
+import { type AnvaApp, createAnvaApp, writeRestartNotice } from "./app.ts";
 import type { ChannelBridge, ChannelSendInput } from "./channels/types.ts";
 import {
   createOarHarnessAdapter,
@@ -449,7 +449,7 @@ describe("AnvaApp + Local IPC API + OAR scriptedRuntime", () => {
     expect(seenInputs[0]).toContain("You are a strict Rust reviewer.");
     expect(seenInputs[0]).toContain("<memory_snapshot>");
     expect(seenInputs[0]).toContain("<anva_runtime>");
-    expect(seenInputs[0]).toContain("service restart --delay <seconds>");
+    expect(seenInputs[0]).toContain("service restart [--delay <seconds>]");
     expect(seenInputs[0]).toContain("</system_context>\n\nfirst question");
 
     expect(seenInputs[1]).toBe("second question");
@@ -866,5 +866,103 @@ describe("Thread status and parent-child delegation", () => {
       `/v1/threads/${parentId}/status`,
     );
     expect(parentStatus.data.thread.turnSeq).toBe(1);
+  });
+
+  it("delivers and consumes a fresh restart notice on startup and ignores expired ones", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-restart-notice-"));
+    const sent: ChannelSendInput[] = [];
+    const makeChannelBridge = (): ChannelBridge => ({
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      listConnections: () => [],
+      connect: () => Promise.reject(new Error("unused")),
+      disconnect: () => Promise.resolve(),
+      send: (input) => {
+        sent.push(input);
+        return Promise.resolve({
+          connectionId: "ch_1",
+          externalChatId: "42",
+          externalThreadId: "7",
+          messageIds: ["m1"],
+        });
+      },
+    });
+    const registry = createRuntimeRegistry([
+      scriptedRuntime({
+        id: "alpha",
+        brand: { name: "Alpha", icon: null },
+        turn: (turn) => turn.say("ok"),
+      }),
+    ]);
+
+    const first = createAnvaApp({
+      home,
+      port: 0,
+      harness: createOarHarnessAdapter(registry),
+      channels: makeChannelBridge,
+    });
+    await first.start();
+    first.store.createAgent({ slug: "main", name: "Main", defaultHarness: "alpha" });
+    const conn = first.store.createChannelConnection({
+      platform: "telegram",
+      agentSlug: "main",
+      botId: "1",
+      botName: "@bot",
+      envKey: "TELEGRAM_BOT_TOKEN",
+    });
+    const thread = first.store.createThread({
+      agentSlug: "main",
+      title: "ops",
+      source: "channel",
+      harness: "alpha",
+    });
+    first.store.upsertChannelRoute({
+      connectionId: conn.id,
+      externalChatId: "42",
+      externalThreadId: "7",
+      threadId: thread.id,
+    });
+    await first.stop();
+
+    // Fresh notice -> delivered once and deleted
+    writeRestartNotice(first.paths.restartNotice, {
+      threadId: thread.id,
+      requestedAt: Date.now(),
+    });
+    const second = createAnvaApp({
+      home,
+      port: 0,
+      harness: createOarHarnessAdapter(registry),
+      channels: makeChannelBridge,
+    });
+    cleanups.push(async () => {
+      await second.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+    await second.start();
+    expect(existsSync(second.paths.restartNotice)).toBe(false);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      agentSlug: "main",
+      target: thread.id,
+    });
+    expect(sent[0]?.text).toContain("Anva daemon restarted");
+    await second.stop();
+
+    // Expired notice -> deleted without sending
+    writeRestartNotice(first.paths.restartNotice, {
+      threadId: thread.id,
+      requestedAt: Date.now() - 10 * 60_000,
+    });
+    const third = createAnvaApp({
+      home,
+      port: 0,
+      harness: createOarHarnessAdapter(registry),
+      channels: makeChannelBridge,
+    });
+    await third.start();
+    expect(existsSync(third.paths.restartNotice)).toBe(false);
+    expect(sent).toHaveLength(1);
+    await third.stop();
   });
 });

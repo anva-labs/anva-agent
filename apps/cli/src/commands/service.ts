@@ -3,9 +3,16 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { homedir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AnvaError, resolveAnvaPaths, type RuntimeInfoFile } from "@anva/core";
+import {
+  AnvaError,
+  resolveAnvaPaths,
+  writeRestartNotice,
+  type RuntimeInfoFile,
+  type ThreadRecord,
+  type ThreadRuntimeStatus,
+} from "@anva/core";
 import { defineCommand } from "citty";
-import { emitResult, getCliRuntime } from "../context.ts";
+import { apiRequest, emitResult, getCliRuntime, resolveConnection } from "../context.ts";
 
 export const LAUNCHD_LABEL = "dev.anva.daemon";
 export const SYSTEMD_UNIT_NAME = "anva.service";
@@ -470,40 +477,222 @@ const serviceStopCommand = defineCommand({
   },
 });
 
+export interface RunningThreadSummary {
+  readonly id: string;
+  readonly agentSlug: string;
+  readonly title: string;
+}
+
+export async function findOtherRunningThreads(
+  env: NodeJS.ProcessEnv,
+  excludeThreadId?: string,
+): Promise<RunningThreadSummary[]> {
+  let conn: { readonly url: string; readonly token: string };
+  try {
+    conn = resolveConnection(env);
+  } catch {
+    return [];
+  }
+  try {
+    const res = await apiRequest<{
+      readonly threads: Array<ThreadRecord & { readonly runtime?: ThreadRuntimeStatus }>;
+    }>(conn, "GET", "/v1/threads");
+    return res.threads
+      .filter((t) => {
+        if (excludeThreadId && t.id === excludeThreadId) {
+          return false;
+        }
+        return t.runtime?.running ?? t.status === "running";
+      })
+      .map((t) => ({
+        id: t.id,
+        agentSlug: t.agentSlug,
+        title: t.title,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export const DEFAULT_SELF_RESTART_WAIT_TIMEOUT_SECONDS = 60;
+export const WAIT_IDLE_POLL_INTERVAL_MS = 500;
+export const POST_IDLE_GRACE_MS = 2000;
+
+export type RestartSchedule =
+  | { readonly mode: "immediate" }
+  | { readonly mode: "delay"; readonly delaySeconds: number }
+  | { readonly mode: "wait_idle"; readonly threadId: string; readonly timeoutSeconds: number };
+
+export function resolveRestartSchedule(
+  rawDelay: string | undefined,
+  currentThreadId: string | undefined,
+): RestartSchedule {
+  if (rawDelay === undefined) {
+    return currentThreadId
+      ? {
+          mode: "wait_idle",
+          threadId: currentThreadId,
+          timeoutSeconds: DEFAULT_SELF_RESTART_WAIT_TIMEOUT_SECONDS,
+        }
+      : { mode: "immediate" };
+  }
+  const parsed = Number(rawDelay);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 300) {
+    throw new AnvaError("invalid_args", "--delay must be a number between 0 and 300 seconds.");
+  }
+  return parsed === 0 ? { mode: "immediate" } : { mode: "delay", delaySeconds: parsed };
+}
+
+export function buildWaitIdleRestartScript(): string {
+  return [
+    'import { spawnSync } from "node:child_process";',
+    "const url = process.env.ANVA_RESTART_URL;",
+    "const token = process.env.ANVA_RESTART_TOKEN;",
+    "const threadId = process.env.ANVA_RESTART_THREAD_ID;",
+    'const timeoutMs = Number(process.env.ANVA_RESTART_TIMEOUT_MS || "60000");',
+    'const pollMs = Number(process.env.ANVA_RESTART_POLL_MS || "500");',
+    'const graceMs = Number(process.env.ANVA_RESTART_GRACE_MS || "2000");',
+    "const cmd = process.env.ANVA_RESTART_CMD;",
+    "const sleep = (ms) => new Promise((r) => setTimeout(r, ms));",
+    "const deadline = Date.now() + Math.max(0, timeoutMs);",
+    "while (url && token && threadId && Date.now() < deadline) {",
+    "  try {",
+    "    const res = await fetch(`${url}/v1/threads/${encodeURIComponent(threadId)}`, {",
+    "      headers: { authorization: `Bearer ${token}` },",
+    "      signal: AbortSignal.timeout(3000),",
+    "    });",
+    "    if (!res.ok) {",
+    "      break;",
+    "    }",
+    "    const data = await res.json();",
+    '    const running = data?.thread?.runtime?.running ?? data?.thread?.status === "running";',
+    "    if (!running) {",
+    "      if (graceMs > 0) await sleep(graceMs);",
+    "      break;",
+    "    }",
+    "  } catch {",
+    "    break;",
+    "  }",
+    "  const remaining = deadline - Date.now();",
+    "  if (remaining <= 0) break;",
+    "  await sleep(Math.min(pollMs, remaining));",
+    "}",
+    "if (cmd) {",
+    '  spawnSync("sh", ["-c", cmd], { env: process.env, stdio: "ignore" });',
+    "}",
+  ].join("\n");
+}
+
+function buildRestartShellCommand(os: SupportedOs, unitPath: string): string {
+  return os === "linux"
+    ? `systemctl --user restart ${SYSTEMD_UNIT_NAME}`
+    : `(launchctl kickstart -k ${shellQuote(launchdTarget())} || launchctl bootstrap ${shellQuote(launchdDomain())} ${shellQuote(unitPath)})`;
+}
+
 const serviceRestartCommand = defineCommand({
   meta: {
     name: "restart",
-    description: "Restart the installed background service (supports --delay for self-restarts)",
+    description:
+      "Restart the installed background service (waits for the current agent turn to finish when run inside a thread)",
   },
   args: {
     delay: {
       type: "string",
       description:
-        "Defer restart by N seconds in the background (1-300; useful inside agent turns)",
+        "Defer restart by a fixed N seconds in the background (0-300; overrides the default wait-for-idle behavior inside agent threads)",
+    },
+    force: {
+      type: "boolean",
+      description: "Restart even if other threads are currently running",
+    },
+    notify: {
+      type: "boolean",
+      description:
+        "Notify the originating thread once restarted (default when ANVA_THREAD_ID is set; use --no-notify to disable)",
     },
     json: { type: "boolean", description: "Print structured JSON output" },
   },
-  run({ args }) {
+  async run({ args }) {
     const rt = getCliRuntime();
-    let delaySeconds = 0;
-    if (args.delay !== undefined) {
-      const parsed = Number(args.delay);
-      if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 300) {
-        throw new AnvaError("invalid_args", "--delay must be a number between 0 and 300 seconds.");
+    const currentThreadId = rt.env.ANVA_THREAD_ID?.trim() || undefined;
+    const schedule = resolveRestartSchedule(args.delay, currentThreadId);
+    if (!args.force) {
+      const others = await findOtherRunningThreads(rt.env, currentThreadId);
+      if (others.length > 0) {
+        const list = others
+          .map((t) => `${t.id} (${t.agentSlug}${t.title ? `: ${t.title}` : ""})`)
+          .join(", ");
+        throw new AnvaError(
+          "service_busy",
+          `Refusing to restart while ${others.length} other thread(s) are running: ${list}. Wait for them to finish or pass --force to interrupt them.`,
+          409,
+        );
       }
-      delaySeconds = parsed;
     }
 
     const os = requireSupportedOs();
     const env = supervisorEnv(os, rt.env);
     const unitPath = requireInstalledUnit(os, rt.env);
     const supervisor = os === "linux" ? "systemd" : "launchd";
+    const paths = resolveAnvaPaths(rt.env.ANVA_HOME);
+    const notifyThreadId = args.notify !== false ? currentThreadId : undefined;
+    const writeNoticeIfNeeded = () => {
+      if (notifyThreadId) {
+        writeRestartNotice(paths.restartNotice, {
+          threadId: notifyThreadId,
+          requestedAt: Date.now(),
+        });
+      }
+    };
+    const notifySuffix = notifyThreadId ? ` Will notify thread ${notifyThreadId} once ready.` : "";
+    const restartShellCmd = buildRestartShellCommand(os, unitPath);
 
-    if (delaySeconds > 0) {
-      const cmd =
-        os === "linux"
-          ? `sleep ${delaySeconds} && systemctl --user restart ${SYSTEMD_UNIT_NAME}`
-          : `sleep ${delaySeconds} && (launchctl kickstart -k ${shellQuote(launchdTarget())} || launchctl bootstrap ${shellQuote(launchdDomain())} ${shellQuote(unitPath)})`;
+    if (schedule.mode === "wait_idle") {
+      let conn: { readonly url: string; readonly token: string } | null = null;
+      try {
+        conn = resolveConnection(rt.env);
+      } catch {
+        conn = null;
+      }
+      if (conn) {
+        writeNoticeIfNeeded();
+        const child = spawn(
+          process.execPath,
+          ["--input-type=module", "-e", buildWaitIdleRestartScript()],
+          {
+            env: {
+              ...env,
+              ANVA_RESTART_URL: conn.url,
+              ANVA_RESTART_TOKEN: conn.token,
+              ANVA_RESTART_THREAD_ID: schedule.threadId,
+              ANVA_RESTART_TIMEOUT_MS: String(schedule.timeoutSeconds * 1000),
+              ANVA_RESTART_POLL_MS: String(WAIT_IDLE_POLL_INTERVAL_MS),
+              ANVA_RESTART_GRACE_MS: String(POST_IDLE_GRACE_MS),
+              ANVA_RESTART_CMD: restartShellCmd,
+            },
+            detached: true,
+            stdio: "ignore",
+          },
+        );
+        child.unref();
+        emitResult(
+          args.json,
+          {
+            scheduled: true,
+            waitForThreadId: schedule.threadId,
+            timeoutSeconds: schedule.timeoutSeconds,
+            supervisor,
+            ...(notifyThreadId ? { notifyThreadId } : {}),
+          },
+          `Scheduled ${supervisor} service restart after thread ${schedule.threadId} finishes (timeout ${schedule.timeoutSeconds}s).${notifySuffix}`,
+        );
+        return;
+      }
+    }
+
+    if (schedule.mode === "delay") {
+      writeNoticeIfNeeded();
+      const cmd = `sleep ${schedule.delaySeconds} && ${restartShellCmd}`;
       const child = spawn("sh", ["-c", cmd], {
         env,
         detached: true,
@@ -512,20 +701,41 @@ const serviceRestartCommand = defineCommand({
       child.unref();
       emitResult(
         args.json,
-        { scheduled: true, delaySeconds, supervisor },
-        `Scheduled ${supervisor} service restart in ${delaySeconds}s.`,
+        {
+          scheduled: true,
+          delaySeconds: schedule.delaySeconds,
+          supervisor,
+          ...(notifyThreadId ? { notifyThreadId } : {}),
+        },
+        `Scheduled ${supervisor} service restart in ${schedule.delaySeconds}s.${notifySuffix}`,
       );
       return;
     }
 
-    if (os === "linux") {
-      runExec("systemctl", ["--user", "restart", SYSTEMD_UNIT_NAME], env);
-      emitResult(args.json, { restarted: true, supervisor }, `Restarted ${SYSTEMD_UNIT_NAME}`);
-      return;
-    }
+    writeNoticeIfNeeded();
+    try {
+      if (os === "linux") {
+        runExec("systemctl", ["--user", "restart", SYSTEMD_UNIT_NAME], env);
+        emitResult(
+          args.json,
+          { restarted: true, supervisor, ...(notifyThreadId ? { notifyThreadId } : {}) },
+          `Restarted ${SYSTEMD_UNIT_NAME}.${notifySuffix}`,
+        );
+        return;
+      }
 
-    startLaunchd(env, unitPath, true);
-    emitResult(args.json, { restarted: true, supervisor }, `Restarted ${LAUNCHD_LABEL}`);
+      startLaunchd(env, unitPath, true);
+      emitResult(
+        args.json,
+        { restarted: true, supervisor, ...(notifyThreadId ? { notifyThreadId } : {}) },
+        `Restarted ${LAUNCHD_LABEL}.${notifySuffix}`,
+      );
+    } catch (error) {
+      if (notifyThreadId) {
+        rmSync(paths.restartNotice, { force: true });
+      }
+      throw error;
+    }
   },
 });
 

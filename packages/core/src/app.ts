@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { serve, type ServerType } from "@hono/node-server";
 import { createApiApp } from "./api/server.ts";
 import type { ChannelBridge, ChannelBridgeFactory } from "./channels/types.ts";
@@ -12,11 +12,62 @@ import { AutomationEngine } from "./runtime/automation-engine.ts";
 import { HistoryIndex } from "./runtime/history-index.ts";
 import { ThreadManager } from "./runtime/thread-manager.ts";
 import { AnvaStore } from "./store/db.ts";
+import { ANVA_VERSION } from "./version.ts";
 
 export interface RuntimeInfoFile {
   readonly pid: number;
   readonly url: string;
   readonly token: string;
+}
+
+export interface RestartNoticeFile {
+  readonly threadId: string;
+  readonly requestedAt: number;
+}
+
+export const RESTART_NOTICE_TTL_MS = 5 * 60_000;
+
+export function writeRestartNotice(noticePath: string, notice: RestartNoticeFile): void {
+  const dir = dirname(noticePath);
+  mkdirSync(dir, { recursive: true });
+  const tmp = join(dir, `.restart-notice.tmp.${process.pid}.${Date.now()}`);
+  writeFileSync(tmp, `${JSON.stringify(notice, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  renameSync(tmp, noticePath);
+}
+
+export function consumeRestartNotice(
+  noticePath: string,
+  nowMs: number = Date.now(),
+  ttlMs: number = RESTART_NOTICE_TTL_MS,
+): RestartNoticeFile | null {
+  if (!existsSync(noticePath)) {
+    return null;
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(noticePath, "utf8");
+  } catch {
+    rmSync(noticePath, { force: true });
+    return null;
+  }
+  rmSync(noticePath, { force: true });
+  try {
+    const parsed = JSON.parse(raw) as Partial<RestartNoticeFile>;
+    if (
+      typeof parsed.threadId !== "string" ||
+      !parsed.threadId.trim() ||
+      typeof parsed.requestedAt !== "number" ||
+      !Number.isFinite(parsed.requestedAt)
+    ) {
+      return null;
+    }
+    if (nowMs - parsed.requestedAt > ttlMs) {
+      return null;
+    }
+    return { threadId: parsed.threadId.trim(), requestedAt: parsed.requestedAt };
+  } catch {
+    return null;
+  }
 }
 
 export interface CreateAnvaAppOptions {
@@ -209,6 +260,19 @@ export function createAnvaApp(options: CreateAnvaAppOptions = {}): AnvaApp {
       threads.recoverStaleThreads();
       if (channels) {
         await channels.start();
+      }
+      const notice = consumeRestartNotice(paths.restartNotice);
+      if (notice && channels) {
+        const thread = store.getThread(notice.threadId);
+        if (thread && store.getChannelRouteByThread(notice.threadId)) {
+          await channels
+            .send({
+              agentSlug: thread.agentSlug,
+              target: notice.threadId,
+              text: `✅ Anva daemon restarted (pid=${process.pid}, v${ANVA_VERSION}).`,
+            })
+            .catch(() => {});
+        }
       }
       automations.start();
       return runtimeInfo;

@@ -5,6 +5,7 @@ export interface AnvaPaths {
   readonly home: string;
   readonly db: string;
   readonly runtime: string;
+  readonly restartNotice: string;
   readonly logsDir: string;
   readonly agentsDir: string;
   agentHome(slug: string): string;
@@ -19,6 +20,7 @@ export function resolveAnvaPaths(homeOverride?: string): AnvaPaths {
     home,
     db: join(home, "anva.db"),
     runtime: join(home, "runtime.json"),
+    restartNotice: join(home, "restart-notice.json"),
     logsDir: join(home, "logs"),
     agentsDir,
     agentHome(slug: string): string {

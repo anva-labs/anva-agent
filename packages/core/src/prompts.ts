@@ -40,7 +40,7 @@ function buildRuntimeBlock(ctx: SystemPromptContext): string {
     '- `ask [--agent <slug> | --thread <id>] "<prompt>" [--harness <h>] [--model <m>] [--wait] [--no-notify]` — start, delegate, or continue a thread. Returns after dispatch and notifies the parent, if set, on completion or failure. Use `--no-notify` to opt out or `--wait` when you need the reply in the same command.',
     '- `channel send --file <path> ["<caption>"]` — send a file or image to the current thread (or pass `<target>`)',
     "- `automation ...` — schedule cron or one-shot tasks (`--help` for options)",
-    "- `service restart --delay <seconds>` — schedule a daemon self-restart after code/config changes (1-300s)",
+    "- `service restart [--delay <seconds>] [--force] [--no-notify]` — restart the daemon (waits for this turn to finish inside agent threads unless `--delay` is given, refuses if other threads are running unless `--force`, and notifies this thread once ready)",
     "",
     "Delegation with threads:",
     "- Each new thread has independent context; give it a self-contained prompt.",
