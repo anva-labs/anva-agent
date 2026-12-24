@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /** Sentinel text indicating a reply should suppress channel delivery. */
 export const NO_REPLY_SENTINEL = "NO_REPLY";
 
@@ -26,16 +28,13 @@ export interface SystemPromptContext {
   readonly persona: string;
   readonly memory: string;
   readonly envNames: readonly string[];
-  readonly envVarsForInline: Readonly<Record<string, string>>;
-  readonly noEnv: boolean;
-  readonly cliPath: string;
 }
 
 function buildRuntimeBlock(ctx: SystemPromptContext): string {
   const lines = [
     "<anva_runtime>",
     `You are "${ctx.agentName}" (slug: \`${ctx.agentSlug}\`) running in Anva. Working directory: \`${ctx.agentHome}\`.`,
-    "- `MEMORY.md`: frozen long-term memory snapshot above; edit on disk to persist notes across sessions.",
+    "- `MEMORY.md`: frozen long-term memory snapshot below; edit on disk to persist notes across sessions.",
     "- `skills/`: custom skills directory.",
     "- Reply directly with plain text (never call `channel send` for normal replies).",
     "",
@@ -60,15 +59,6 @@ function buildRuntimeBlock(ctx: SystemPromptContext): string {
     );
   }
 
-  if (ctx.noEnv) {
-    const anvaApi = ctx.envVarsForInline.ANVA_API ?? "";
-    const anvaToken = ctx.envVarsForInline.ANVA_TOKEN ?? "";
-    const anvaThreadId = ctx.envVarsForInline.ANVA_THREAD_ID ?? "";
-    lines.push(
-      `This harness does not inherit custom env; prefix \`${ctx.cliPath}\` calls with \`ANVA_API='${anvaApi}' ANVA_TOKEN='${anvaToken}' ANVA_AGENT_SLUG='${ctx.agentSlug}' ANVA_THREAD_ID='${anvaThreadId}'\`.`,
-    );
-  }
-
   lines.push("</anva_runtime>");
   return lines.join("\n");
 }
@@ -82,11 +72,16 @@ export function buildSystemPromptSnapshot(ctx: SystemPromptContext): string {
   if (persona) {
     parts.push(`<persona>\n${persona}\n</persona>`);
   }
+  parts.push(buildRuntimeBlock(ctx));
   if (memory) {
     parts.push(`<memory_snapshot>\n${memory}\n</memory_snapshot>`);
   }
-  parts.push(buildRuntimeBlock(ctx));
   return parts.join("\n\n");
+}
+
+/** Content-addressed SHA-256 digest used to deduplicate frozen thread prompt snapshots. */
+export function hashPromptSnapshot(content: string): string {
+  return createHash("sha256").update(content).digest("hex");
 }
 
 /** Wrap a session system prompt inline before the first user message when appendSystemPrompt is unsupported. */

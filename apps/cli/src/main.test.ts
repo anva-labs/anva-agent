@@ -70,7 +70,6 @@ function createMockHarness(holdTurns?: Promise<void>): HarnessAdapter {
       };
       const handle: HarnessSessionHandle = {
         id: sessionId,
-        noEnv: false,
         supportsImages: true,
         deliver: (text: string) => {
           if (running) {

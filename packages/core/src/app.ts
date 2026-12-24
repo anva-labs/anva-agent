@@ -78,7 +78,6 @@ export interface CreateAnvaAppOptions {
   readonly automationPollMs?: number;
   readonly harness?: HarnessAdapter;
   readonly channels?: ChannelBridgeFactory;
-  readonly cliPath?: string;
   readonly token?: string;
 }
 
@@ -143,7 +142,6 @@ export function createAnvaApp(options: CreateAnvaAppOptions = {}): AnvaApp {
     idleTtlMs:
       options.idleTtlMs ??
       (process.env.ANVA_IDLE_TTL_MS ? Number(process.env.ANVA_IDLE_TTL_MS) : undefined),
-    cliPath: options.cliPath,
     getApiConfig: () => ({ url: currentUrl, token }),
     onBackgroundReply: async ({ threadId, agentSlug, reply }) => {
       const trimmed = reply.trim();

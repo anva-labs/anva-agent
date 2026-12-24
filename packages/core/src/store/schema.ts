@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 export const SCHEMA_MIGRATIONS_SQL = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -163,6 +163,19 @@ CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id, last_
     version: 6,
     sql: `
 ALTER TABLE threads ADD COLUMN effort TEXT;
+`,
+  },
+  {
+    version: 7,
+    sql: `
+CREATE TABLE IF NOT EXISTS prompt_snapshots (
+  hash       TEXT PRIMARY KEY,
+  content    TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) STRICT;
+
+ALTER TABLE threads ADD COLUMN prompt_snapshot_hash TEXT REFERENCES prompt_snapshots(hash);
+CREATE INDEX IF NOT EXISTS idx_threads_prompt_snapshot_hash ON threads(prompt_snapshot_hash);
 `,
   },
 ];

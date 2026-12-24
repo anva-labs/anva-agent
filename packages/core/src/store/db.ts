@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { AnvaError } from "../errors.ts";
 import { createId } from "../ids.ts";
+import { hashPromptSnapshot } from "../prompts.ts";
 import { MIGRATIONS, SCHEMA_MIGRATIONS_SQL, SCHEMA_VERSION } from "./schema.ts";
 
 export interface AgentRecord {
@@ -27,6 +28,7 @@ export interface ThreadRecord {
   readonly model: string | null;
   readonly effort: string | null;
   readonly nativeSessionId: string | null;
+  readonly promptSnapshotHash: string | null;
   readonly status: ThreadStatus;
   readonly lastError: string | null;
   readonly turnSeq: number;
@@ -197,6 +199,7 @@ function toThread(row: SqlRow): ThreadRecord {
     model: nullableStr(row, "model"),
     effort: nullableStr(row, "effort"),
     nativeSessionId: nullableStr(row, "native_session_id"),
+    promptSnapshotHash: nullableStr(row, "prompt_snapshot_hash"),
     status: toThreadStatus(str(row, "status")),
     lastError: nullableStr(row, "last_error"),
     turnSeq: num(row, "turn_seq"),
@@ -467,6 +470,7 @@ export class AnvaStore {
       model,
       effort,
       nativeSessionId: null,
+      promptSnapshotHash: null,
       status: "idle",
       lastError: null,
       turnSeq: 0,
@@ -549,11 +553,54 @@ export class AnvaStore {
     return toThread(row);
   }
 
-  setThreadNativeSessionId(id: string, nativeSessionId: string): void {
+  bindThreadSession(
+    id: string,
+    input: {
+      readonly nativeSessionId?: string;
+      readonly promptSnapshotContent?: string;
+    },
+  ): string | null {
+    const now = Date.now();
+    const hash =
+      input.promptSnapshotContent !== undefined
+        ? hashPromptSnapshot(input.promptSnapshotContent)
+        : null;
+    this.db.exec("BEGIN;");
+    try {
+      if (input.promptSnapshotContent !== undefined && hash !== null) {
+        this.db
+          .prepare(
+            "INSERT OR IGNORE INTO prompt_snapshots (hash, content, created_at) VALUES (?, ?, ?)",
+          )
+          .run(hash, input.promptSnapshotContent, now);
+      }
+      if (input.nativeSessionId !== undefined || hash !== null) {
+        this.db
+          .prepare(
+            "UPDATE threads SET native_session_id = COALESCE(?, native_session_id), prompt_snapshot_hash = COALESCE(?, prompt_snapshot_hash), updated_at = ? WHERE id = ?",
+          )
+          .run(input.nativeSessionId ?? null, hash, now, id);
+      }
+      this.db.exec("COMMIT;");
+    } catch (error) {
+      this.db.exec("ROLLBACK;");
+      throw error;
+    }
+    return hash;
+  }
+
+  getPromptSnapshot(hash: string): string | null {
+    const row = this.db.prepare("SELECT content FROM prompt_snapshots WHERE hash = ?").get(hash) as
+      | SqlRow
+      | undefined;
+    return row ? str(row, "content") : null;
+  }
+
+  setThreadPromptSnapshotHash(id: string, hash: string | null): void {
     const now = Date.now();
     this.db
-      .prepare("UPDATE threads SET native_session_id = ?, updated_at = ? WHERE id = ?")
-      .run(nativeSessionId, now, id);
+      .prepare("UPDATE threads SET prompt_snapshot_hash = ?, updated_at = ? WHERE id = ?")
+      .run(hash, now, id);
   }
 
   touchThread(id: string, at = Date.now()): void {

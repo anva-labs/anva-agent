@@ -200,7 +200,6 @@ export function createApiApp(deps: ApiDeps): Hono {
     const agents = deps.store.listAgents().map((agent) => ({
       ...agent,
       home: deps.paths.agentHome(agent.slug),
-      noEnv: deps.harness.refusesEnv(agent.defaultHarness),
     }));
     return c.json({ agents });
   });
@@ -212,6 +211,13 @@ export function createApiApp(deps: ApiDeps): Hono {
       throw new AnvaError(
         "harness_unknown",
         `Unknown harness "${body.harness}". Run "anva harnesses" to inspect available harnesses.`,
+        400,
+      );
+    }
+    if (deps.harness.refusesEnv(body.harness)) {
+      throw new AnvaError(
+        "harness_unsupported",
+        `Harness "${body.harness}" does not support custom environment variables, which Anva requires.`,
         400,
       );
     }
@@ -231,7 +237,6 @@ export function createApiApp(deps: ApiDeps): Hono {
         agent: {
           ...agent,
           home: homeDir,
-          noEnv: deps.harness.refusesEnv(agent.defaultHarness),
         },
       },
       201,
@@ -248,6 +253,13 @@ export function createApiApp(deps: ApiDeps): Hono {
         400,
       );
     }
+    if (body.harness && deps.harness.refusesEnv(body.harness)) {
+      throw new AnvaError(
+        "harness_unsupported",
+        `Harness "${body.harness}" does not support custom environment variables, which Anva requires.`,
+        400,
+      );
+    }
     const agent = deps.store.updateAgent(slug, {
       name: body.name,
       defaultHarness: body.harness,
@@ -257,7 +269,6 @@ export function createApiApp(deps: ApiDeps): Hono {
       agent: {
         ...agent,
         home: deps.paths.agentHome(agent.slug),
-        noEnv: deps.harness.refusesEnv(agent.defaultHarness),
       },
     });
   });

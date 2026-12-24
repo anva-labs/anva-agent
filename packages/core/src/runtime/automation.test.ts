@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   AnvaStore,
   type AnvaApp,
@@ -47,7 +47,6 @@ function createTestApp(options: {
       seq += 1;
       const handle: HarnessSessionHandle = {
         id: openOpts.resume ?? `sess_${seq}`,
-        noEnv: false,
         supportsImages: false,
         deliver: (text: string) => {
           options.llmCalls?.push({ prompt: text });
@@ -423,11 +422,15 @@ describe("Phase 3 Script-first Automation", () => {
       },
     );
     await app.automations.tick();
-    await new Promise((r) => setTimeout(r, 180));
-    const afterOnce = app.store.getAutomation(onceCreated.automation.id)!;
-    expect(afterOnce.enabled).toBe(false);
-    expect(afterOnce.nextRunAt).toBeNull();
-    expect(app.store.listAutomationRuns(afterOnce.id)[0]?.status).toBe("succeeded");
+    await vi.waitFor(
+      () => {
+        const afterOnce = app.store.getAutomation(onceCreated.automation.id)!;
+        expect(afterOnce.enabled).toBe(false);
+        expect(afterOnce.nextRunAt).toBeNull();
+        expect(app.store.listAutomationRuns(afterOnce.id)[0]?.status).toBe("succeeded");
+      },
+      { timeout: 2000 },
+    );
 
     // Overlap check: due cron automation with an in-flight run skips cleanly
     const overlap = await api<{ readonly automation: AutomationRecord }>(
@@ -446,10 +449,14 @@ describe("Phase 3 Script-first Automation", () => {
     await app.automations.tick();
     app.store.updateAutomation(overlap.automation.id, { nextRunAt: Date.now() - 100 });
     await app.automations.tick();
-    await new Promise((r) => setTimeout(r, 180));
-    const runs = app.store.listAutomationRuns(overlap.automation.id);
-    expect(runs.some((r) => r.status === "skipped")).toBe(true);
-    expect(runs.some((r) => r.status === "succeeded")).toBe(true);
+    await vi.waitFor(
+      () => {
+        const runs = app.store.listAutomationRuns(overlap.automation.id);
+        expect(runs.some((r) => r.status === "skipped")).toBe(true);
+        expect(runs.some((r) => r.status === "succeeded")).toBe(true);
+      },
+      { timeout: 2000 },
+    );
   });
 
   it.each([

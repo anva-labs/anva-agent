@@ -110,7 +110,7 @@ const agentListCommand = defineCommand({
   async run({ args }) {
     const conn = resolveConnection(getCliRuntime().env);
     const res = await apiRequest<{
-      readonly agents: (AgentRecord & { readonly home: string; readonly noEnv: boolean })[];
+      readonly agents: (AgentRecord & { readonly home: string })[];
     }>(conn, "GET", "/v1/agents");
     const lines = res.agents.map(
       (a) =>
