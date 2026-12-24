@@ -63,13 +63,13 @@ describe("createOarHarnessAdapter", () => {
     } satisfies Partial<AnvaError>);
   });
 
-  it("maps resumeAppendBehavior and omits appendSystemPrompt on grok/factory resume", async () => {
+  it("omits appendSystemPrompt on resume for grok/factory runtimes", async () => {
     const seenAppend: Array<{
       readonly id: string;
       readonly resume?: string;
       readonly append?: string;
     }> = [];
-    const makeRt = (id: string, provided?: "immediate" | "next_compaction"): Runtime => {
+    const makeRt = (id: string): Runtime => {
       const base = scriptedRuntime({
         id,
         brand: { name: id, icon: null },
@@ -79,16 +79,6 @@ describe("createOarHarnessAdapter", () => {
       });
       return {
         ...base,
-        ...(provided
-          ? {
-              resumedSessionOptions: {
-                appendSystemPrompt: {
-                  provided,
-                  omitted: provided === "next_compaction" ? "saved_until_compaction" : "default",
-                },
-              },
-            }
-          : {}),
         session: async (installation, options) => {
           seenAppend.push({
             id,
@@ -101,18 +91,13 @@ describe("createOarHarnessAdapter", () => {
     };
 
     const adapter = createOarHarnessAdapter(
-      createRuntimeRegistry([
-        makeRt("pi", "immediate"),
-        makeRt("codex", "next_compaction"),
-        makeRt("grok"),
-        makeRt("factory"),
-      ]),
+      createRuntimeRegistry([makeRt("pi"), makeRt("codex"), makeRt("grok"), makeRt("factory")]),
     );
 
-    expect(adapter.resumeAppendBehavior?.("pi")).toBe("immediate");
-    expect(adapter.resumeAppendBehavior?.("codex")).toBe("next_compaction");
-    expect(adapter.resumeAppendBehavior?.("grok")).toBe("omit");
-    expect(adapter.resumeAppendBehavior?.("factory")).toBe("omit");
+    expect(adapter.omitsAppendOnResume?.("pi")).toBe(false);
+    expect(adapter.omitsAppendOnResume?.("codex")).toBe(false);
+    expect(adapter.omitsAppendOnResume?.("grok")).toBe(true);
+    expect(adapter.omitsAppendOnResume?.("factory")).toBe(true);
 
     const callbacks = { onTextDelta: () => {}, onTurnEnded: () => {}, onExited: () => {} };
     const grokNew = await adapter.open(

@@ -12,7 +12,6 @@ import {
   type HarnessAdapter,
   type HarnessCompactResult,
   type HarnessOpenOptions,
-  type HarnessResumeAppendBehavior,
   type HarnessSessionCallbacks,
   type HarnessSessionHandle,
 } from "./harness/oar-adapter.ts";
@@ -1242,7 +1241,6 @@ describe("noEnv rejection and prompt snapshot freezing", () => {
 
   function createPromptCacheHarness(
     options: {
-      readonly resumeBehavior?: HarnessResumeAppendBehavior;
       readonly noAppendSystemPrompt?: boolean;
       readonly compactOutcome?: () => HarnessCompactResult | Promise<HarnessCompactResult>;
       readonly onDispose?: (sessionId: string) => Promise<void> | void;
@@ -1268,7 +1266,6 @@ describe("noEnv rejection and prompt snapshot freezing", () => {
       has: (id) => id === "cache-mock",
       refusesEnv: () => false,
       manualCompaction: () => ({ kind: "supported", activeTurn: "reject" }),
-      resumeAppendBehavior: () => options.resumeBehavior ?? "immediate",
       catalog: () => Promise.resolve([]),
       probe: (id) =>
         Promise.resolve({
@@ -1465,9 +1462,10 @@ describe("noEnv rejection and prompt snapshot freezing", () => {
     expect(app.store.getThread(t.data.threadId)?.promptSnapshotHash).toBeNull();
   });
 
-  it("refreshes prompt after manual compact on immediate harnesses (pi) and skips recycle when unchanged", async () => {
-    const home = mkdtempSync(join(tmpdir(), "anva-compact-immediate-"));
-    const mock = createPromptCacheHarness({ resumeBehavior: "immediate" });
+  it("refreshes prompt after successful manual compact, skips recycle when unchanged, and keeps snapshot on failure", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-compact-refresh-"));
+    let nextOutcome: HarnessCompactResult = { kind: "completed" };
+    const mock = createPromptCacheHarness({ compactOutcome: () => nextOutcome });
     const app = createAnvaApp({ home, port: 0, harness: mock.harness });
     cleanups.push(async () => {
       await app.stop();
@@ -1492,11 +1490,19 @@ describe("noEnv rejection and prompt snapshot freezing", () => {
     expect(mock.disposes).toHaveLength(0);
     expect(mock.opens).toHaveLength(1);
 
-    // Update MEMORY.md, then compact: compact runs on the old warm session first, then recycles
+    // Failed compact keeps the existing frozen snapshot and warm session intact
     writeFileSync(memPath, "# Memory v2\n", "utf8");
+    nextOutcome = { kind: "failed", code: "native_failed", reason: "boom" };
+    const failedCompact = await app.threads.compactThread(t.data.threadId);
+    expect(failedCompact.kind).toBe("failed");
+    expect(app.store.getThread(t.data.threadId)?.promptSnapshotHash).toBe(hashV1);
+    expect(mock.disposes).toHaveLength(0);
+
+    // Successful compact runs on the old warm session first, then clears hash and recycles
+    nextOutcome = { kind: "completed" };
     const compactChanged = await app.threads.compactThread(t.data.threadId);
     expect(compactChanged.kind).toBe("completed");
-    expect(mock.compactCalls[1]?.appendSystemPrompt).toContain("# Memory v1");
+    expect(mock.compactCalls[2]?.appendSystemPrompt).toContain("# Memory v1");
     expect(mock.disposes).toHaveLength(1);
     expect(app.store.getThread(t.data.threadId)?.promptSnapshotHash).toBeNull();
 
@@ -1511,66 +1517,9 @@ describe("noEnv rejection and prompt snapshot freezing", () => {
     expect(app.store.getThread(t.data.threadId)?.promptSnapshotHash).not.toBe(hashV1);
   });
 
-  it("stages updated prompt before manual compact on next_compaction harnesses (codex/claude) and rolls back on failure", async () => {
-    const home = mkdtempSync(join(tmpdir(), "anva-compact-next-"));
-    let nextOutcome: HarnessCompactResult = { kind: "completed" };
-    const mock = createPromptCacheHarness({
-      resumeBehavior: "next_compaction",
-      compactOutcome: () => nextOutcome,
-    });
-    const app = createAnvaApp({ home, port: 0, harness: mock.harness });
-    cleanups.push(async () => {
-      await app.stop();
-      rmSync(home, { recursive: true, force: true });
-    });
-    await app.start();
-
-    await api(app, "POST", "/v1/agents", {
-      slug: "codex-agent",
-      name: "Codex",
-      harness: "cache-mock",
-    });
-    const memPath = join(app.paths.agentHome("codex-agent"), "MEMORY.md");
-    writeFileSync(memPath, "# Memory v1\n", "utf8");
-
-    const t = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
-      agent: "codex-agent",
-      prompt: "turn 1",
-      wait: true,
-    });
-    const hashV1 = app.store.getThread(t.data.threadId)?.promptSnapshotHash;
-
-    // Failed compact does not commit v2 and disposes the staged session
-    writeFileSync(memPath, "# Memory v2\n", "utf8");
-    nextOutcome = { kind: "failed", code: "native_failed", reason: "boom" };
-    const failedCompact = await app.threads.compactThread(t.data.threadId);
-    expect(failedCompact.kind).toBe("failed");
-    expect(app.store.getThread(t.data.threadId)?.promptSnapshotHash).toBe(hashV1);
-    expect(mock.compactCalls[0]?.appendSystemPrompt).toContain("# Memory v2");
-    expect(mock.disposes).toHaveLength(2); // old session + failed staged session
-
-    // Successful compact stages v2 before compacting and commits the new hash immediately
-    nextOutcome = { kind: "completed" };
-    const okCompact = await app.threads.compactThread(t.data.threadId);
-    expect(okCompact.kind).toBe("completed");
-    expect(mock.compactCalls[1]?.appendSystemPrompt).toContain("# Memory v2");
-    const hashV2 = app.store.getThread(t.data.threadId)?.promptSnapshotHash;
-    expect(hashV2).toBeTruthy();
-    expect(hashV2).not.toBe(hashV1);
-
-    // Subsequent message reuses the already-active v2 session without extra reopen
-    const opensBeforeNextAsk = mock.opens.length;
-    await api(app, "POST", "/v1/ask", {
-      threadId: t.data.threadId,
-      prompt: "turn 2",
-      wait: true,
-    });
-    expect(mock.opens).toHaveLength(opensBeforeNextAsk);
-  });
-
-  it("refreshes prompt after auto compaction ends on immediate harnesses once the active turn finishes", async () => {
+  it("refreshes prompt after auto compaction ends once the active turn finishes", async () => {
     const home = mkdtempSync(join(tmpdir(), "anva-auto-compact-"));
-    const mock = createPromptCacheHarness({ resumeBehavior: "immediate" });
+    const mock = createPromptCacheHarness();
     const app = createAnvaApp({ home, port: 0, harness: mock.harness });
     cleanups.push(async () => {
       await app.stop();
@@ -1626,63 +1575,11 @@ describe("noEnv rejection and prompt snapshot freezing", () => {
     expect(app.store.getThread(t.data.threadId)?.promptSnapshotHash).not.toBe(hashV1);
   });
 
-  it("refreshes next_compaction harnesses (codex/claude) after auto compaction so future compactions receive updated prompts", async () => {
-    const home = mkdtempSync(join(tmpdir(), "anva-auto-compact-next-"));
-    const mock = createPromptCacheHarness({ resumeBehavior: "next_compaction" });
-    const app = createAnvaApp({ home, port: 0, harness: mock.harness });
-    cleanups.push(async () => {
-      await app.stop();
-      rmSync(home, { recursive: true, force: true });
-    });
-    await app.start();
-
-    await api(app, "POST", "/v1/agents", {
-      slug: "auto-codex",
-      name: "AutoCodex",
-      harness: "cache-mock",
-    });
-    const memPath = join(app.paths.agentHome("auto-codex"), "MEMORY.md");
-    writeFileSync(memPath, "# Memory v1\n", "utf8");
-
-    const t = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
-      agent: "auto-codex",
-      prompt: "turn 1",
-      wait: true,
-    });
-    const hashV1 = app.store.getThread(t.data.threadId)?.promptSnapshotHash;
-
-    writeFileSync(memPath, "# Memory v2\n", "utf8");
-    mock.deferNextTurn();
-    const turn2Promise = api<{ readonly reply: string }>(app, "POST", "/v1/ask", {
-      threadId: t.data.threadId,
-      prompt: "turn 2",
-      wait: true,
-    });
-    await waitUntil(() => app.threads.getThreadRuntimeStatus(t.data.threadId).running);
-    mock.emitCompactionEnded("completed");
-    mock.finishHeldTurn();
-    await turn2Promise;
-
-    expect(mock.disposes).toHaveLength(1);
-    expect(app.store.getThread(t.data.threadId)?.promptSnapshotHash).toBeNull();
-
-    // Next turn resumes with v2 so the next compaction receives the updated prompt
-    await api(app, "POST", "/v1/ask", {
-      threadId: t.data.threadId,
-      prompt: "turn 3",
-      wait: true,
-    });
-    expect(mock.opens).toHaveLength(2);
-    expect(mock.opens[1]?.appendSystemPrompt).toContain("# Memory v2");
-    expect(app.store.getThread(t.data.threadId)?.promptSnapshotHash).not.toBe(hashV1);
-  });
-
   it("serializes concurrent compact and ask calls while an async recycle dispose is in flight", async () => {
     const home = mkdtempSync(join(tmpdir(), "anva-recycle-race-"));
     let releaseDispose: (() => void) | null = null;
     let deferFirstDispose = true;
     const mock = createPromptCacheHarness({
-      resumeBehavior: "immediate",
       onDispose: () => {
         if (!deferFirstDispose) {
           return;
@@ -1734,7 +1631,7 @@ describe("noEnv rejection and prompt snapshot freezing", () => {
 
   it("serializes synchronous ask -> compact and compact -> ask races on a warm idle session", async () => {
     const home = mkdtempSync(join(tmpdir(), "anva-warm-ask-compact-race-"));
-    const mock = createPromptCacheHarness({ resumeBehavior: "next_compaction" });
+    const mock = createPromptCacheHarness();
     const app = createAnvaApp({ home, port: 0, harness: mock.harness });
     cleanups.push(async () => {
       await app.stop();
@@ -1781,7 +1678,6 @@ describe("noEnv rejection and prompt snapshot freezing", () => {
     const home = mkdtempSync(join(tmpdir(), "anva-parent-compact-notice-"));
     let releaseCompact: (() => void) | null = null;
     const mock = createPromptCacheHarness({
-      resumeBehavior: "immediate",
       compactOutcome: () =>
         new Promise<HarnessCompactResult>((resolve) => {
           releaseCompact = () => resolve({ kind: "completed" });
@@ -1835,7 +1731,7 @@ describe("noEnv rejection and prompt snapshot freezing", () => {
 
   it("isolates auto-refresh disk errors so the active turn still settles and later turns retry refresh", async () => {
     const home = mkdtempSync(join(tmpdir(), "anva-refresh-error-"));
-    const mock = createPromptCacheHarness({ resumeBehavior: "immediate" });
+    const mock = createPromptCacheHarness();
     const app = createAnvaApp({ home, port: 0, harness: mock.harness });
     cleanups.push(async () => {
       await app.stop();

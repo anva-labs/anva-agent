@@ -44,7 +44,7 @@ interface QueuedTurnEntry {
 
 type ThreadLifecycle =
   | { readonly kind: "opening"; readonly promise: Promise<ActiveThread> }
-  | { readonly kind: "compacting"; readonly done: Promise<void> }
+  | { readonly kind: "compacting" }
   | { readonly kind: "closing"; readonly done: Promise<void> };
 
 interface ActiveThread {
@@ -57,7 +57,6 @@ interface ActiveThread {
   pendingSystemPrompt: string | null;
   promptSnapshotHash: string | null;
   refreshPromptAfterTurn: boolean;
-  manualCompacting: boolean;
   pendingDelivers: number;
   turnInFlight: boolean;
   currentTurnSeq: number;
@@ -406,10 +405,7 @@ export class ThreadManager {
     const session = this.active.get(threadId);
     return Boolean(
       session &&
-      (session.turnInFlight ||
-        session.pendingDelivers > 0 ||
-        session.manualCompacting ||
-        session.handle.isRunning()),
+      (session.turnInFlight || session.pendingDelivers > 0 || session.handle.isRunning()),
     );
   }
 
@@ -675,11 +671,7 @@ export class ThreadManager {
 
     const prevOp = this.lifecycle.get(threadId);
     const prevClose = prevOp?.kind === "closing" ? prevOp.done : null;
-    let releaseCompact!: () => void;
-    const compactDone = new Promise<void>((resolve) => {
-      releaseCompact = resolve;
-    });
-    const compactEntry: ThreadLifecycle = { kind: "compacting", done: compactDone };
+    const compactEntry: ThreadLifecycle = { kind: "compacting" };
     this.lifecycle.set(threadId, compactEntry);
 
     try {
@@ -689,16 +681,6 @@ export class ThreadManager {
 
       const currentThread = this.store.getThread(threadId) ?? thread;
       const existing = this.active.get(threadId);
-      if (
-        existing &&
-        (existing.turnInFlight || existing.pendingDelivers > 0 || existing.handle.isRunning())
-      ) {
-        throw new AnvaError(
-          "thread_busy",
-          `Thread "${threadId}" has an active turn; wait for it to finish or /stop it before compacting.`,
-          409,
-        );
-      }
       if (!existing && !currentThread.nativeSessionId) {
         throw new AnvaError(
           "invalid_request",
@@ -707,46 +689,9 @@ export class ThreadManager {
         );
       }
 
-      const behavior = this.harness.resumeAppendBehavior?.(currentThread.harness) ?? "immediate";
-      const latestSnapshot = this.buildLatestPromptSnapshot(currentThread.agentSlug);
-
-      let session: ActiveThread;
-      let stagedNextCompactionSnapshot: { readonly content: string; readonly hash: string } | null =
-        null;
-
-      if (
-        behavior === "next_compaction" &&
-        currentThread.nativeSessionId &&
-        !existing?.handle.noAppendSystemPrompt &&
-        latestSnapshot.hash !== currentThread.promptSnapshotHash
-      ) {
-        if (existing) {
-          this.active.delete(threadId);
-          await existing.handle.dispose();
-        }
-        stagedNextCompactionSnapshot = latestSnapshot;
-        session = await this.openSession(currentThread, {
-          overridePromptSnapshot: latestSnapshot,
-        });
-      } else {
-        session = existing ?? (await this.openSession(currentThread));
-      }
-
-      if (session.turnInFlight || session.handle.isRunning()) {
-        throw new AnvaError(
-          "thread_busy",
-          `Thread "${threadId}" has an active turn; wait for it to finish or /stop it before compacting.`,
-          409,
-        );
-      }
+      const session = existing ?? (await this.openSession(currentThread));
       if (!session.handle.compact) {
         const usage = session.handle.contextUsage();
-        if (stagedNextCompactionSnapshot) {
-          if (this.active.get(threadId) === session) {
-            this.active.delete(threadId);
-          }
-          await session.handle.dispose().catch(() => {});
-        }
         return {
           kind: "unsupported",
           reason: `Harness "${currentThread.harness}" does not support manual compaction.`,
@@ -757,55 +702,23 @@ export class ThreadManager {
       }
 
       const before = session.handle.contextUsage();
-      session.manualCompacting = true;
-      let outcome: HarnessCompactResult;
-      try {
-        outcome = await session.handle.compact();
-      } catch (error) {
-        if (stagedNextCompactionSnapshot) {
-          if (this.active.get(threadId) === session) {
-            this.active.delete(threadId);
-          }
-          await session.handle.dispose().catch(() => {});
-        }
-        throw error;
-      } finally {
-        session.manualCompacting = false;
-      }
+      const outcome = await session.handle.compact();
       const after = session.handle.contextUsage();
       session.lastActivityAt = Date.now();
 
-      if (stagedNextCompactionSnapshot) {
-        if (outcome.kind === "completed" && !session.handle.noAppendSystemPrompt) {
-          const savedHash = this.store.bindThreadSession(threadId, {
-            promptSnapshotContent: stagedNextCompactionSnapshot.content,
-          });
-          session.promptSnapshotHash = savedHash;
-        } else {
-          if (this.active.get(threadId) === session) {
-            this.active.delete(threadId);
-          }
-          await session.handle.dispose().catch(() => {});
-        }
-      } else if (
+      if (
         outcome.kind === "completed" &&
-        behavior === "immediate" &&
-        !session.handle.noAppendSystemPrompt
+        !session.handle.noAppendSystemPrompt &&
+        !this.harness.omitsAppendOnResume?.(currentThread.harness) &&
+        session.promptSnapshotHash !== this.buildLatestPromptSnapshot(currentThread.agentSlug).hash
       ) {
-        const postCompactLatest = this.buildLatestPromptSnapshot(currentThread.agentSlug);
-        if (session.promptSnapshotHash !== postCompactLatest.hash) {
-          this.store.setThreadPromptSnapshotHash(threadId, null);
-          if (this.active.get(threadId) === session) {
-            this.active.delete(threadId);
-          }
-          await session.handle.dispose().catch(() => {});
-        }
+        this.store.setThreadPromptSnapshotHash(threadId, null);
+        await this.closeSession(session);
       }
 
-      const updatedThread = this.store.getThread(threadId) ?? currentThread;
       return {
         ...outcome,
-        thread: updatedThread,
+        thread: this.store.getThread(threadId) ?? currentThread,
         before,
         after,
       };
@@ -813,7 +726,6 @@ export class ThreadManager {
       if (this.lifecycle.get(threadId) === compactEntry) {
         this.lifecycle.delete(threadId);
       }
-      releaseCompact();
       if (this.pendingParentNotices.has(threadId) && !this.isThreadBusy(threadId)) {
         this.scheduleParentWakeup(threadId);
       }
@@ -975,12 +887,7 @@ export class ThreadManager {
     }
   }
 
-  private async openSession(
-    thread: ThreadRecord,
-    options?: {
-      readonly overridePromptSnapshot?: { readonly content: string; readonly hash: string };
-    },
-  ): Promise<ActiveThread> {
+  private async openSession(thread: ThreadRecord): Promise<ActiveThread> {
     const agent = this.store.getAgent(thread.agentSlug);
     if (!agent) {
       throw new AnvaError("agent_not_found", `Agent "${thread.agentSlug}" was not found.`, 404);
@@ -1004,26 +911,20 @@ export class ThreadManager {
       ANVA_THREAD_ID: thread.id,
     };
 
+    const saved = thread.promptSnapshotHash
+      ? this.store.getPromptSnapshot(thread.promptSnapshotHash)
+      : null;
     let appendSystemPrompt: string;
     let resolvedHash: string;
     let shouldPersistSnapshot = false;
-
-    if (options?.overridePromptSnapshot) {
-      appendSystemPrompt = options.overridePromptSnapshot.content;
-      resolvedHash = options.overridePromptSnapshot.hash;
+    if (saved !== null && thread.promptSnapshotHash) {
+      appendSystemPrompt = saved;
+      resolvedHash = thread.promptSnapshotHash;
     } else {
-      const saved = thread.promptSnapshotHash
-        ? this.store.getPromptSnapshot(thread.promptSnapshotHash)
-        : null;
-      if (saved !== null && thread.promptSnapshotHash) {
-        appendSystemPrompt = saved;
-        resolvedHash = thread.promptSnapshotHash;
-      } else {
-        const latest = this.buildLatestPromptSnapshot(agent.slug);
-        appendSystemPrompt = latest.content;
-        resolvedHash = latest.hash;
-        shouldPersistSnapshot = true;
-      }
+      const latest = this.buildLatestPromptSnapshot(agent.slug);
+      appendSystemPrompt = latest.content;
+      resolvedHash = latest.hash;
+      shouldPersistSnapshot = true;
     }
 
     let stateRef: ActiveThread | undefined;
@@ -1103,7 +1004,6 @@ export class ThreadManager {
           : null,
       promptSnapshotHash: effectiveHash,
       refreshPromptAfterTurn: false,
-      manualCompacting: false,
       pendingDelivers: 0,
       turnInFlight: false,
       currentTurnSeq: thread.turnSeq,
@@ -1128,13 +1028,10 @@ export class ThreadManager {
   private handleCompactionEnded(session: ActiveThread, outcome: HarnessCompactionOutcome): void {
     if (
       outcome !== "completed" ||
-      session.manualCompacting ||
-      session.handle.noAppendSystemPrompt
+      this.lifecycle.get(session.threadId)?.kind === "compacting" ||
+      session.handle.noAppendSystemPrompt ||
+      this.harness.omitsAppendOnResume?.(session.harness)
     ) {
-      return;
-    }
-    const behavior = this.harness.resumeAppendBehavior?.(session.harness) ?? "immediate";
-    if (behavior === "omit") {
       return;
     }
     if (

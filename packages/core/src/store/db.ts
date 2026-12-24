@@ -553,13 +553,6 @@ export class AnvaStore {
     return toThread(row);
   }
 
-  setThreadNativeSessionId(id: string, nativeSessionId: string): void {
-    const now = Date.now();
-    this.db
-      .prepare("UPDATE threads SET native_session_id = ?, updated_at = ? WHERE id = ?")
-      .run(nativeSessionId, now, id);
-  }
-
   bindThreadSession(
     id: string,
     input: {
@@ -568,31 +561,25 @@ export class AnvaStore {
     },
   ): string | null {
     const now = Date.now();
-    let hash: string | null = null;
+    const hash =
+      input.promptSnapshotContent !== undefined
+        ? hashPromptSnapshot(input.promptSnapshotContent)
+        : null;
     this.db.exec("BEGIN;");
     try {
-      if (input.promptSnapshotContent !== undefined) {
-        hash = hashPromptSnapshot(input.promptSnapshotContent);
+      if (input.promptSnapshotContent !== undefined && hash !== null) {
         this.db
           .prepare(
             "INSERT OR IGNORE INTO prompt_snapshots (hash, content, created_at) VALUES (?, ?, ?)",
           )
           .run(hash, input.promptSnapshotContent, now);
       }
-      if (input.nativeSessionId !== undefined && hash !== null) {
+      if (input.nativeSessionId !== undefined || hash !== null) {
         this.db
           .prepare(
-            "UPDATE threads SET native_session_id = ?, prompt_snapshot_hash = ?, updated_at = ? WHERE id = ?",
+            "UPDATE threads SET native_session_id = COALESCE(?, native_session_id), prompt_snapshot_hash = COALESCE(?, prompt_snapshot_hash), updated_at = ? WHERE id = ?",
           )
-          .run(input.nativeSessionId, hash, now, id);
-      } else if (input.nativeSessionId !== undefined) {
-        this.db
-          .prepare("UPDATE threads SET native_session_id = ?, updated_at = ? WHERE id = ?")
-          .run(input.nativeSessionId, now, id);
-      } else if (hash !== null) {
-        this.db
-          .prepare("UPDATE threads SET prompt_snapshot_hash = ?, updated_at = ? WHERE id = ?")
-          .run(hash, now, id);
+          .run(input.nativeSessionId ?? null, hash, now, id);
       }
       this.db.exec("COMMIT;");
     } catch (error) {

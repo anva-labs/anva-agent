@@ -71,7 +71,6 @@ export {
   type HarnessModel,
   type HarnessModelList,
   type HarnessOpenOptions,
-  type HarnessResumeAppendBehavior,
   type HarnessSessionCallbacks,
   type HarnessSessionHandle,
   type HarnessStatus,

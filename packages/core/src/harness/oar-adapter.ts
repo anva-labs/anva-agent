@@ -72,7 +72,6 @@ export interface HarnessOpenOptions {
   readonly env: Readonly<Record<string, string>>;
 }
 
-export type HarnessResumeAppendBehavior = "immediate" | "next_compaction" | "omit";
 export type HarnessCompactionOutcome = "completed" | "aborted" | "failed";
 
 export interface HarnessTurnEnd {
@@ -137,7 +136,7 @@ export interface HarnessAdapter {
   has(harnessId: string): boolean;
   refusesEnv(harnessId: string): boolean;
   manualCompaction?(harnessId: string): HarnessManualCompaction | undefined;
-  resumeAppendBehavior?(harnessId: string): HarnessResumeAppendBehavior;
+  omitsAppendOnResume?(harnessId: string): boolean;
   catalog(): Promise<HarnessStatus[]>;
   probe(harnessId: string): Promise<HarnessStatus>;
   models(harnessId: string, cwd?: string): Promise<HarnessModelList>;
@@ -149,17 +148,6 @@ export interface HarnessAdapter {
 
 const PROBE_TIMEOUT_MS = 15_000;
 const RESUME_OMIT_APPEND_RUNTIMES = new Set(["grok", "factory"]);
-
-// OAR leaves `resumedSessionOptions` omitted for unmeasured runtimes; default to
-// "immediate" for compatibility unless OAR declares "next_compaction" or the
-// runtime explicitly rejects appendSystemPrompt on resume.
-function resolveResumeAppendBehavior(runtime: Runtime): HarnessResumeAppendBehavior {
-  if (RESUME_OMIT_APPEND_RUNTIMES.has(runtime.id)) {
-    return "omit";
-  }
-  const provided = runtime.resumedSessionOptions?.appendSystemPrompt?.provided;
-  return provided === "next_compaction" ? "next_compaction" : "immediate";
-}
 
 function selectRuntime(runtime: Runtime): Runtime {
   return runtime.execution === "process" ? runtime.withPlacement("isolated") : runtime;
@@ -333,9 +321,8 @@ export function createOarHarnessAdapter(
       return registry.get(harnessId)?.manualCompaction;
     },
 
-    resumeAppendBehavior(harnessId: string): HarnessResumeAppendBehavior {
-      const rt = registry.get(harnessId);
-      return rt ? resolveResumeAppendBehavior(rt) : "immediate";
+    omitsAppendOnResume(harnessId: string): boolean {
+      return RESUME_OMIT_APPEND_RUNTIMES.has(harnessId);
     },
 
     async catalog(): Promise<HarnessStatus[]> {
@@ -407,7 +394,7 @@ export function createOarHarnessAdapter(
       }
       const canAppendPrompt = !("appendSystemPrompt" in refused);
       const omitAppendOnResume =
-        Boolean(options.resume) && resolveResumeAppendBehavior(runtime) === "omit";
+        Boolean(options.resume) && RESUME_OMIT_APPEND_RUNTIMES.has(runtime.id);
 
       const sessionOptions: SessionOptions = {
         cwd: options.cwd,
