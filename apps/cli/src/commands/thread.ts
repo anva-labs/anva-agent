@@ -65,7 +65,8 @@ const threadListCommand = defineCommand({
     const lines = res.threads.map((t) => {
       const state = t.runtime.running ? "running" : t.status;
       const parentTag = t.parentThreadId ? `\tparent=${t.parentThreadId}` : "";
-      return `${t.id}\t${t.agentSlug}\t${t.harness}${t.model ? `:${t.model}` : ""}\t${state}${parentTag}\t${t.title}`;
+      const effortTag = t.effort ? `@${t.effort}` : "";
+      return `${t.id}\t${t.agentSlug}\t${t.harness}${t.model ? `:${t.model}` : ""}${effortTag}\t${state}${parentTag}\t${t.title}`;
     });
     emitResult(args.json, res, lines.length > 0 ? lines.join("\n") : "(no threads)");
   },
@@ -274,6 +275,9 @@ const threadStatusCommand = defineCommand({
     const lines = [
       `Thread: ${thread.id} (${thread.agentSlug})`,
       `Harness: ${thread.harness}${(runtime.activeModel ?? thread.model) ? ` / ${runtime.activeModel ?? thread.model}` : ""}`,
+      ...(runtime.activeEffort || thread.effort
+        ? [`Effort: ${runtime.activeEffort ?? thread.effort}`]
+        : []),
       `Status: ${state} (turn #${thread.turnSeq})`,
     ];
     if (thread.parentThreadId) {

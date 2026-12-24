@@ -25,6 +25,7 @@ export interface ThreadRecord {
   readonly source: ThreadSource;
   readonly harness: string;
   readonly model: string | null;
+  readonly effort: string | null;
   readonly nativeSessionId: string | null;
   readonly status: ThreadStatus;
   readonly lastError: string | null;
@@ -194,6 +195,7 @@ function toThread(row: SqlRow): ThreadRecord {
     source: toThreadSource(str(row, "source")),
     harness: str(row, "harness"),
     model: nullableStr(row, "model"),
+    effort: nullableStr(row, "effort"),
     nativeSessionId: nullableStr(row, "native_session_id"),
     status: toThreadStatus(str(row, "status")),
     lastError: nullableStr(row, "last_error"),
@@ -429,6 +431,7 @@ export class AnvaStore {
     readonly source?: ThreadSource;
     readonly harness: string;
     readonly model?: string | null;
+    readonly effort?: string | null;
   }): ThreadRecord {
     const id = createId("th");
     const now = Date.now();
@@ -436,11 +439,24 @@ export class AnvaStore {
     const title = input.title ?? "";
     const source = input.source ?? "cli";
     const model = input.model ?? null;
+    const effort = input.effort ?? null;
     this.db
       .prepare(
-        "INSERT INTO threads (id, agent_slug, parent_thread_id, title, source, harness, model, native_session_id, status, last_error, turn_seq, last_turn_started_at, last_turn_ended_at, last_activity_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'idle', NULL, 0, NULL, NULL, ?, ?, ?)",
+        "INSERT INTO threads (id, agent_slug, parent_thread_id, title, source, harness, model, effort, native_session_id, status, last_error, turn_seq, last_turn_started_at, last_turn_ended_at, last_activity_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'idle', NULL, 0, NULL, NULL, ?, ?, ?)",
       )
-      .run(id, input.agentSlug, parentThreadId, title, source, input.harness, model, now, now, now);
+      .run(
+        id,
+        input.agentSlug,
+        parentThreadId,
+        title,
+        source,
+        input.harness,
+        model,
+        effort,
+        now,
+        now,
+        now,
+      );
     return {
       id,
       agentSlug: input.agentSlug,
@@ -449,6 +465,7 @@ export class AnvaStore {
       source,
       harness: input.harness,
       model,
+      effort,
       nativeSessionId: null,
       status: "idle",
       lastError: null,
@@ -491,11 +508,30 @@ export class AnvaStore {
     return rows.map(toThread);
   }
 
-  updateThreadModel(id: string, model: string | null): ThreadRecord {
+  updateThreadModel(id: string, model: string | null, effort?: string | null): ThreadRecord {
+    const now = Date.now();
+    const row = (
+      effort !== undefined
+        ? this.db
+            .prepare(
+              "UPDATE threads SET model = ?, effort = ?, updated_at = ? WHERE id = ? RETURNING *",
+            )
+            .get(model, effort, now, id)
+        : this.db
+            .prepare("UPDATE threads SET model = ?, updated_at = ? WHERE id = ? RETURNING *")
+            .get(model, now, id)
+    ) as SqlRow | undefined;
+    if (!row) {
+      throw new AnvaError("thread_not_found", `Thread "${id}" was not found.`, 404);
+    }
+    return toThread(row);
+  }
+
+  updateThreadEffort(id: string, effort: string | null): ThreadRecord {
     const now = Date.now();
     const row = this.db
-      .prepare("UPDATE threads SET model = ?, updated_at = ? WHERE id = ? RETURNING *")
-      .get(model, now, id) as SqlRow | undefined;
+      .prepare("UPDATE threads SET effort = ?, updated_at = ? WHERE id = ? RETURNING *")
+      .get(effort, now, id) as SqlRow | undefined;
     if (!row) {
       throw new AnvaError("thread_not_found", `Thread "${id}" was not found.`, 404);
     }

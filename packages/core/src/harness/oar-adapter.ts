@@ -4,6 +4,8 @@ import {
   createPiRuntime,
   createRuntimeRegistry,
   defaultRuntimes,
+  ModelConfirmationError,
+  UnsupportedOptionError,
   type DeliverWhen,
   type Event,
   type FailureClass,
@@ -50,6 +52,9 @@ export interface HarnessModel {
   readonly name: string;
   readonly isDefault?: boolean;
   readonly disabledReason?: string;
+  readonly effortLevels?: readonly string[];
+  readonly defaultEffort?: string;
+  readonly effortUnavailableReason?: string;
 }
 
 export type HarnessModelList =
@@ -60,6 +65,7 @@ export type HarnessModelList =
 export interface HarnessOpenOptions {
   readonly harness: string;
   readonly model?: string | null;
+  readonly effort?: string | null;
   readonly cwd: string;
   readonly resume?: string | null;
   readonly appendSystemPrompt: string;
@@ -119,6 +125,7 @@ export interface HarnessSessionHandle {
   dispose(): Promise<void>;
   contextUsage(): HarnessContextUsage | null;
   activeModel(): string | null;
+  activeEffort?(): string | null;
   isRunning(): boolean;
 }
 
@@ -345,6 +352,11 @@ export function createOarHarnessAdapter(
           name: m.displayName ?? m.id,
           ...(m.default ? { isDefault: true } : {}),
           ...(m.disabled ? { disabledReason: m.disabled.reason } : {}),
+          ...(m.effortLevels && m.effortLevels.length > 0 ? { effortLevels: m.effortLevels } : {}),
+          ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+          ...(m.effortUnavailableReason
+            ? { effortUnavailableReason: m.effortUnavailableReason }
+            : {}),
         })),
       };
     },
@@ -370,6 +382,7 @@ export function createOarHarnessAdapter(
       const sessionOptions: SessionOptions = {
         cwd: options.cwd,
         ...(options.model ? { model: options.model } : {}),
+        ...(options.effort ? { effort: options.effort } : {}),
         ...(options.resume ? { resume: options.resume } : {}),
         ...(canAppendPrompt && options.appendSystemPrompt
           ? { appendSystemPrompt: options.appendSystemPrompt }
@@ -381,15 +394,30 @@ export function createOarHarnessAdapter(
       try {
         session = await runtime.session(snapshot, sessionOptions);
       } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        if (error instanceof UnsupportedOptionError) {
+          const code =
+            error.option === "effort"
+              ? "effort_not_supported"
+              : error.option === "model"
+                ? "model_not_supported"
+                : "unsupported_option";
+          throw new AnvaError(code, `${detail} Adjust or reset with "/effort" or "/model".`, 400);
+        }
+        if (error instanceof ModelConfirmationError) {
+          throw new AnvaError(
+            "model_not_supported",
+            `${detail} Adjust or reset with "/model" or "/effort".`,
+            400,
+          );
+        }
         if (options.resume) {
-          const detail = error instanceof Error ? error.message : String(error);
           throw new AnvaError(
             "session_resume_failed",
             `Failed to resume native session "${options.resume}" (${detail}). Start a new thread with "anva ask --agent <slug> ...".`,
             409,
           );
         }
-        const detail = error instanceof Error ? error.message : String(error);
         throw new AnvaError("harness_open_failed", detail, 502);
       }
 
@@ -494,6 +522,10 @@ export function createOarHarnessAdapter(
 
         activeModel(): string | null {
           return session.model().value;
+        },
+
+        activeEffort(): string | null {
+          return session.effort().value;
         },
 
         isRunning(): boolean {

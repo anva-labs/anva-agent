@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export const SCHEMA_MIGRATIONS_SQL = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -157,6 +157,12 @@ ALTER TABLE threads ADD COLUMN turn_seq INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE threads ADD COLUMN last_turn_started_at INTEGER;
 ALTER TABLE threads ADD COLUMN last_turn_ended_at INTEGER;
 CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id, last_activity_at DESC);
+`,
+  },
+  {
+    version: 6,
+    sql: `
+ALTER TABLE threads ADD COLUMN effort TEXT;
 `,
   },
 ];

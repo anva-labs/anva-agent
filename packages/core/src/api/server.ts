@@ -46,6 +46,7 @@ const askSchema = z.object({
   prompt: z.string().min(1),
   harness: z.string().min(1).optional(),
   model: z.string().min(1).nullable().optional(),
+  effort: z.string().min(1).nullable().optional(),
   wait: z.boolean().optional(),
 });
 
@@ -55,6 +56,10 @@ const stopThreadSchema = z.object({
 
 const switchModelSchema = z.object({
   model: z.string().min(1).nullable(),
+});
+
+const switchEffortSchema = z.object({
+  effort: z.string().min(1).nullable(),
 });
 
 const renameThreadSchema = z.object({
@@ -277,6 +282,7 @@ export function createApiApp(deps: ApiDeps): Hono {
       prompt: body.prompt,
       harness: body.harness,
       model: body.model,
+      effort: body.effort,
       async: !body.wait,
       source: "cli",
     });
@@ -365,6 +371,13 @@ export function createApiApp(deps: ApiDeps): Hono {
     const id = c.req.param("id");
     const body = parseBody(switchModelSchema, await readJsonBody(c));
     const thread = await deps.threads.switchModel(id, body.model);
+    return c.json({ thread });
+  });
+
+  app.patch("/v1/threads/:id/effort", async (c) => {
+    const id = c.req.param("id");
+    const body = parseBody(switchEffortSchema, await readJsonBody(c));
+    const thread = await deps.threads.switchEffort(id, body.effort);
     return c.json({ thread });
   });
 

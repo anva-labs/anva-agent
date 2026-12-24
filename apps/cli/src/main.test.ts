@@ -42,7 +42,21 @@ function createMockHarness(holdTurns?: Promise<void>): HarnessAdapter {
     models: () =>
       Promise.resolve({
         kind: "ok",
-        models: [{ id: "mock-1", name: "Mock 1", isDefault: true }],
+        models: [
+          {
+            id: "mock-1",
+            name: "Mock 1",
+            isDefault: true,
+            effortLevels: ["low", "medium", "high", "xhigh"],
+            defaultEffort: "medium",
+          },
+          {
+            id: "mock-2",
+            name: "Mock 2",
+            effortLevels: ["low", "medium", "high"],
+            defaultEffort: "medium",
+          },
+        ],
       }),
     open: (options: HarnessOpenOptions, callbacks: HarnessSessionCallbacks) => {
       seq += 1;
@@ -79,6 +93,7 @@ function createMockHarness(holdTurns?: Promise<void>): HarnessAdapter {
         dispose: () => Promise.resolve(),
         contextUsage: () => null,
         activeModel: () => options.model ?? "mock-1",
+        activeEffort: () => options.effort ?? null,
         isRunning: () => running,
       };
       return Promise.resolve(handle);
@@ -647,5 +662,58 @@ describe("@anva/cli", () => {
     const harnessesRes = await runCli(["harnesses"], env);
     expect(harnessesRes.exitCode, harnessesRes.stderr).toBe(0);
     expect(harnessesRes.stdout).toContain("Gemini Models · Weekly Limit: 70% left");
+  });
+
+  it("supports ask --effort and displays effort in thread status and list", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-cli-effort-"));
+    const app = createAnvaApp({
+      home,
+      port: 0,
+      harness: createMockHarness(),
+    });
+    await app.start();
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    const env = { ANVA_HOME: home };
+    const created = await runCli(
+      ["agent", "create", "analyst", "--name", "Analyst", "--harness", "mock"],
+      env,
+    );
+    expect(created.exitCode, created.stderr).toBe(0);
+
+    const askRes = await runCli(
+      ["ask", "--agent", "analyst", "Hello", "--effort", "xhigh", "--wait", "--json"],
+      env,
+    );
+    expect(askRes.exitCode, askRes.stderr).toBe(0);
+    const { threadId } = JSON.parse(askRes.stdout) as { readonly threadId: string };
+    expect(app.store.getThread(threadId)?.effort).toBe("xhigh");
+
+    // Switch effort via ask --thread --effort
+    const switchRes = await runCli(
+      ["ask", "--thread", threadId, "Follow up", "--effort", "low", "--wait"],
+      env,
+    );
+    expect(switchRes.exitCode, switchRes.stderr).toBe(0);
+    expect(app.store.getThread(threadId)?.effort).toBe("low");
+
+    const statusRes = await runCli(["thread", "status", threadId], env);
+    expect(statusRes.exitCode).toBe(0);
+    expect(statusRes.stdout).toContain("Effort: low");
+
+    const listThreadsRes = await runCli(["thread", "list", "--agent", "analyst"], env);
+    expect(listThreadsRes.exitCode).toBe(0);
+    expect(listThreadsRes.stdout).toContain("mock@low");
+
+    // Reset effort via ask --thread --effort default (applies model default "medium" on resumed session)
+    const resetRes = await runCli(
+      ["ask", "--thread", threadId, "Back to default", "--effort", "default", "--wait"],
+      env,
+    );
+    expect(resetRes.exitCode, resetRes.stderr).toBe(0);
+    expect(app.store.getThread(threadId)?.effort).toBe("medium");
   });
 });

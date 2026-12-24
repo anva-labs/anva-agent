@@ -95,6 +95,10 @@ export const askCommand = defineCommand({
     },
     harness: { type: "string", description: "Override harness when starting a new thread" },
     model: { type: "string", description: "Override or switch model on current harness" },
+    effort: {
+      type: "string",
+      description: "Override or switch reasoning effort on current thread (use default to reset)",
+    },
     wait: {
       type: "boolean",
       description: "Wait for the reply instead of returning after dispatch",
@@ -109,7 +113,7 @@ export const askCommand = defineCommand({
   async run({ args, cmd }) {
     const rt = getCliRuntime();
     const usage =
-      'Usage: anva ask [--agent <slug> | --thread <id>] "<prompt>" [--harness <h>] [--model <m>] [--wait] [--no-notify]';
+      'Usage: anva ask [--agent <slug> | --thread <id>] "<prompt>" [--harness <h>] [--model <m>] [--effort <e>] [--wait] [--no-notify]';
 
     const unknownOption = Object.keys(args).find(
       (key) => key !== "_" && !Object.hasOwn(cmd.args ?? {}, key),
@@ -179,6 +183,13 @@ export const askCommand = defineCommand({
 
     const conn = resolveConnection(rt.env);
 
+    const effort =
+      args.effort === undefined
+        ? undefined
+        : args.effort === "default" || args.effort === "reset"
+          ? null
+          : args.effort;
+
     const res = await apiRequest<AskResult>(conn, "POST", "/v1/ask", {
       ...(agentSlug ? { agent: agentSlug } : {}),
       ...(threadId !== undefined ? { threadId } : {}),
@@ -187,6 +198,7 @@ export const askCommand = defineCommand({
       prompt,
       ...(args.harness ? { harness: args.harness } : {}),
       ...(args.model !== undefined ? { model: args.model } : {}),
+      ...(effort !== undefined ? { effort } : {}),
       ...(args.wait ? { wait: true } : {}),
     });
 
