@@ -191,6 +191,8 @@ export class HistoryIndex {
     readonly agentSlug?: string;
     readonly threadId: string;
     readonly tail?: number;
+    readonly around?: string;
+    readonly context?: number;
     readonly full?: boolean;
   }): ThreadReadResult {
     const thread = this.store.getThread(options.threadId);
@@ -203,7 +205,32 @@ export class HistoryIndex {
         404,
       );
     }
-    const rawMessages = this.store.listMessages(thread.id, options.tail ?? 20);
+    let rawMessages: MessageRecord[];
+    if (options.around === undefined) {
+      if (options.context !== undefined) {
+        throw new AnvaError("invalid_request", "--context requires --around.");
+      }
+      rawMessages = this.store.listMessages(thread.id, options.tail ?? 20);
+    } else {
+      const context = options.context ?? 5;
+      if (!Number.isInteger(context) || context < 0 || context > 1000) {
+        throw new AnvaError("invalid_request", "--context must be an integer from 0 to 1000.");
+      }
+      const target = this.store.getMessage(thread.id, options.around);
+      if (!target) {
+        throw new AnvaError(
+          "message_not_found",
+          `Message "${options.around}" was not found in thread "${thread.id}".`,
+          404,
+        );
+      }
+      const { before, after } = this.store.listMessagesAroundRowid(
+        thread.id,
+        target.rowid,
+        context,
+      );
+      rawMessages = [...before, target, ...after];
+    }
     const full = options.full ?? false;
     return {
       threadId: thread.id,

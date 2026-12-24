@@ -112,9 +112,12 @@ Search past conversations across English and Chinese and read thread transcripts
 
 ```sh
 anva thread search "deploy checklist" --agent main
-anva thread read <thread_id> [--tail 20] [--full]
+anva thread read <thread_id> [--tail 20] [--full] [--json]
+anva thread read <thread_id> --around <message_id> [--context 5] [--full] [--json]
 anva db rebuild-fts
 ```
+
+Use `--around` with a message ID from `thread read --json` to read that message and up to five messages on each side in chronological order. Set `--context` to 0–1000 to change the count per side. `--around` and `--tail` are mutually exclusive.
 
 All query and mutation CLI commands accept `--json` for structured output (except `anva start` and `anva service logs`).
 

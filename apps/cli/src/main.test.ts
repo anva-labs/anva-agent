@@ -8,6 +8,7 @@ import {
   type HarnessOpenOptions,
   type HarnessSessionCallbacks,
   type HarnessSessionHandle,
+  type ThreadReadResult,
 } from "@anva/core";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { runCli } from "./main.ts";
@@ -392,12 +393,35 @@ describe("@anva/cli", () => {
     // thread read works without --agent
     const readRes = await runCli(["thread", "read", parsed1.threadId, "--json"], env);
     expect(readRes.exitCode).toBe(0);
-    const readData = JSON.parse(readRes.stdout) as {
-      readonly agentSlug: string;
-      readonly messages: { readonly role: string; readonly content: string }[];
-    };
+    const readData = JSON.parse(readRes.stdout) as ThreadReadResult;
     expect(readData.agentSlug).toBe("coder");
     expect(readData.messages).toHaveLength(4);
+
+    const read = (...args: string[]) => runCli(["thread", "read", parsed1.threadId, ...args], env);
+    const around = await read("--around", readData.messages[1]!.id, "--context", "1", "--json");
+    expect(around.exitCode, around.stderr).toBe(0);
+    expect(JSON.parse(around.stdout)).toEqual({
+      ...readData,
+      messages: readData.messages.slice(0, 3),
+    });
+    const tail = await read("--tail", "1", "--full", "--json");
+    expect(JSON.parse(tail.stdout)).toEqual({ ...readData, messages: readData.messages.slice(-1) });
+
+    const other = app.store.createThread({ agentSlug: "coder", harness: "mock" });
+    const missing = await runCli(
+      ["thread", "read", other.id, "--around", readData.messages[0]!.id],
+      env,
+    );
+    expect(missing.exitCode).not.toBe(0);
+    expect(missing.stderr).toContain(
+      `Message "${readData.messages[0]!.id}" was not found in thread "${other.id}"`,
+    );
+    const conflict = await read("--around", readData.messages[0]!.id, "--tail", "2");
+    expect(conflict.exitCode).not.toBe(0);
+    expect(conflict.stderr).toContain("--around and --tail");
+    const invalid = await read("--around", readData.messages[0]!.id, "--context", "-1");
+    expect(invalid.exitCode).not.toBe(0);
+    expect(invalid.stderr).toContain("--context must be");
 
     // thread status reflects persisted state and latest reply
     const statusRes = await runCli(["thread", "status", parsed1.threadId, "--json"], env);

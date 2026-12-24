@@ -356,11 +356,24 @@ export function createApiApp(deps: ApiDeps): Hono {
     const threadId = c.req.param("id");
     const agentSlug = c.req.query("agent")?.trim() || undefined;
     const tailRaw = c.req.query("tail");
+    const around = c.req.query("around")?.trim();
+    const context = c.req.query("context")?.trim();
+    if (around === "") {
+      throw new AnvaError("invalid_request", "--around requires a message ID.");
+    }
+    if (context === "") {
+      throw new AnvaError("invalid_request", "--context requires a number.");
+    }
+    if (around !== undefined && tailRaw !== undefined) {
+      throw new AnvaError("invalid_request", "--around and --tail cannot be used together.");
+    }
     const tail = tailRaw ? Number(tailRaw) : undefined;
     const full = c.req.query("full") === "true";
     const result = deps.history.read({
       agentSlug,
       threadId,
+      around,
+      context: context === undefined ? undefined : Number(context),
       tail: Number.isFinite(tail) ? tail : undefined,
       full,
     });

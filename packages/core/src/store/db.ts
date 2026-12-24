@@ -683,6 +683,13 @@ export class AnvaStore {
     };
   }
 
+  getMessage(threadId: string, messageId: string): MessageRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM messages WHERE thread_id = ? AND id = ?")
+      .get(threadId, messageId) as SqlRow | undefined;
+    return row ? toMessage(row) : null;
+  }
+
   listMessages(threadId: string, tail = 20): MessageRecord[] {
     const limit = Math.max(1, Math.min(tail, 1000));
     const rows = this.db
