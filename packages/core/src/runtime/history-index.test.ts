@@ -114,6 +114,32 @@ describe("HistoryIndex (SQLite FTS5 trigram + CJK fallback)", () => {
     expect(withoutAuto.map((h) => h.threadId)).toEqual([interactive.id]);
   });
 
+  it("reads ordered windows within one thread even beyond the default tail", () => {
+    const { store, index } = createTestIndex();
+    store.createAgent({ slug: "coder", name: "Coder", defaultHarness: "scripted" });
+    const thread = { agentSlug: "coder", harness: "scripted" };
+    const threadId = store.createThread(thread).id;
+    const other = store.createThread(thread).id;
+    const ids = Array.from({ length: 30 }, (_, i) => {
+      const message = { agentSlug: "coder", role: "user" as const, content: String(i) };
+      store.insertMessage({ ...message, threadId: other });
+      return store.insertMessage({ ...message, threadId }).id;
+    });
+    const read = (position: number, context?: number) =>
+      index.read({ threadId, around: ids[position]!, context }).messages.map((m) => m.id);
+
+    expect(read(6)).toEqual(ids.slice(1, 12));
+    expect(read(6, 2)).toEqual(ids.slice(4, 9));
+    expect(read(6, 0)).toEqual([ids[6]]);
+    expect(read(0)).toEqual(ids.slice(0, 6));
+    expect(read(29)).toEqual(ids.slice(-6));
+    expect(read(6, 50)).toEqual(ids);
+    expect(index.read({ threadId }).messages.map((m) => m.id)).toEqual(ids.slice(-20));
+    expect(() => index.read({ threadId: other, around: ids[6]! })).toThrow(
+      expect.objectContaining({ code: "message_not_found", status: 404 }),
+    );
+  });
+
   it("truncates long messages in read() unless full is true and supports rebuild()", () => {
     const { store, index } = createTestIndex();
     store.createAgent({ slug: "coder", name: "Coder", defaultHarness: "scripted" });

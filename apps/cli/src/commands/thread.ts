@@ -155,6 +155,11 @@ const threadReadCommand = defineCommand({
     threadId: { type: "positional", description: "Thread ID", required: true },
     agent: { type: "string", description: "Optional agent slug ownership check" },
     tail: { type: "string", description: "Number of recent messages to return" },
+    around: { type: "string", description: "Center on a message ID (incompatible with --tail)" },
+    context: {
+      type: "string",
+      description: "Messages on each side of --around (0–1000, default 5)",
+    },
     full: { type: "boolean", description: "Disable 2000-character per-message truncation" },
     json: { type: "boolean", description: "Print structured JSON output" },
   },
@@ -167,6 +172,12 @@ const threadReadCommand = defineCommand({
     }
     if (args.tail) {
       params.set("tail", args.tail);
+    }
+    if (args.around !== undefined) {
+      params.set("around", args.around);
+    }
+    if (args.context !== undefined) {
+      params.set("context", args.context);
     }
     if (args.full) {
       params.set("full", "true");
