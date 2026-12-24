@@ -1,7 +1,6 @@
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { createRuntimeRegistry, type Runtime, UnsupportedOptionError } from "@botiverse/oar";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -15,8 +14,6 @@ import {
   type HarnessSessionHandle,
 } from "./harness/oar-adapter.ts";
 import { setAgentEnvVar } from "./home/env.ts";
-import { AnvaStore } from "./store/db.ts";
-import { MIGRATIONS, SCHEMA_MIGRATIONS_SQL } from "./store/schema.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -34,10 +31,7 @@ function setupApp(
     readonly failResumeOn?: Set<string>;
     readonly onTurn?: Parameters<typeof scriptedRuntime>[0]["turn"];
     readonly openedEfforts?: Array<string | undefined>;
-    readonly listModelsCwds?: Array<string | undefined>;
     readonly rejectEfforts?: Set<string>;
-    readonly delayOpenMs?: number;
-    readonly delayListModelsMs?: number;
   } = {},
 ): { readonly app: AnvaApp; readonly home: string } {
   const home = mkdtempSync(join(tmpdir(), "anva-app-test-"));
@@ -61,45 +55,31 @@ function setupApp(
 
   const alpha: Runtime = {
     ...baseAlpha,
-    listModels: async (_inst, listOpts) => {
-      options.listModelsCwds?.push(listOpts?.cwd);
-      if (options.delayListModelsMs) {
-        await new Promise((r) => setTimeout(r, options.delayListModelsMs));
-      }
-      return {
-        kind: "ok",
-        models: [
-          {
-            id: "alpha-1",
-            displayName: "Alpha 1",
-            default: true,
-            effortLevels: ["low", "medium", "high", "xhigh"],
-            defaultEffort: "medium",
-          },
-          {
-            id: "alpha-2",
-            displayName: "Alpha 2",
-            effortLevels: ["low", "medium", "high"],
-            defaultEffort: "medium",
-          },
-          { id: "alpha-3", displayName: "Alpha 3" },
-          {
-            id: "alpha-4",
-            displayName: "Alpha 4",
-            effortUnavailableReason: "Native catalog could not probe effort menu right now.",
-          },
-          {
-            id: "alpha-5",
-            displayName: "Alpha 5",
-            effortLevels: ["low", "high"],
-          },
-        ],
-      };
-    },
+    listModels: async () => ({
+      kind: "ok",
+      models: [
+        {
+          id: "alpha-1",
+          displayName: "Alpha 1",
+          default: true,
+          effortLevels: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "medium",
+        },
+        {
+          id: "alpha-2",
+          displayName: "Alpha 2",
+          effortLevels: ["low", "medium", "high"],
+          defaultEffort: "medium",
+        },
+        { id: "alpha-3", displayName: "Alpha 3" },
+        {
+          id: "alpha-4",
+          displayName: "Alpha 4",
+          effortUnavailableReason: "Native catalog could not probe effort menu right now.",
+        },
+      ],
+    }),
     session: async (installation, sessionOptions, context) => {
-      if (options.delayOpenMs) {
-        await new Promise((r) => setTimeout(r, options.delayOpenMs));
-      }
       if (sessionOptions.effort && options.rejectEfforts?.has(sessionOptions.effort)) {
         throw new UnsupportedOptionError(
           "effort",
@@ -1026,10 +1006,12 @@ describe("Thread status and parent-child delegation", () => {
     await third.stop();
   });
 
-  it("exposes effort levels, validates and switches per-thread effort, and resets incompatible effort on model switch", async () => {
+  it("exposes effort levels, validates and switches per-thread effort, resets on model switch/default, and recovers from OAR option refusals", async () => {
     const openedEfforts: Array<string | undefined> = [];
+    const rejectEfforts = new Set<string>();
     const { app } = setupApp({
       openedEfforts,
+      rejectEfforts,
       onTurn: (turn) => {
         const effort = openedEfforts.at(-1) ?? "default";
         turn.say(`echo:${turn.input}|model=${turn.options.model ?? "default"}|effort=${effort}`);
@@ -1052,28 +1034,18 @@ describe("Thread status and parent-child delegation", () => {
       defaultEffort: "medium",
     });
 
-    // 2. Agent default effort propagates to new threads
-    const createdAgent = await api<{
-      readonly agent: { readonly slug: string; readonly defaultEffort: string | null };
-    }>(app, "POST", "/v1/agents", {
-      slug: "thinker",
-      name: "Thinker",
-      harness: "alpha",
-      effort: "high",
-    });
-    expect(createdAgent.status).toBe(201);
-    expect(createdAgent.data.agent.defaultEffort).toBe("high");
+    await api(app, "POST", "/v1/agents", { slug: "thinker", name: "Thinker", harness: "alpha" });
 
+    // 2. New thread with explicit effort applies it; invalid effort fails fast without creating a thread
     const turn1 = await api<{ readonly threadId: string; readonly reply: string }>(
       app,
       "POST",
       "/v1/ask",
-      { agent: "thinker", prompt: "first", wait: true },
+      { agent: "thinker", prompt: "first", effort: "high", wait: true },
     );
     expect(turn1.status).toBe(200);
     expect(turn1.data.reply).toBe("echo:first|model=default|effort=high");
 
-    // 3. Invalid effort on new thread fails fast without creating a thread
     const threadsBefore = app.store.listThreads({ agentSlug: "thinker" }).length;
     const badAsk = await api<{ readonly error: string }>(app, "POST", "/v1/ask", {
       agent: "thinker",
@@ -1085,7 +1057,7 @@ describe("Thread status and parent-child delegation", () => {
     expect(badAsk.data.error).toBe("effort_not_supported");
     expect(app.store.listThreads({ agentSlug: "thinker" }).length).toBe(threadsBefore);
 
-    // 4. PATCH /v1/threads/:id/effort validates and applies on resume
+    // 3. PATCH /v1/threads/:id/effort validates, applies on resume, and surfaces activeEffort
     const badSwitch = await api<{ readonly error: string }>(
       app,
       "PATCH",
@@ -1109,7 +1081,6 @@ describe("Thread status and parent-child delegation", () => {
       prompt: "second",
       wait: true,
     });
-    expect(turn2.status).toBe(200);
     expect(turn2.data.reply).toBe("echo:second|model=default|effort=xhigh");
 
     const status = await api<{ readonly runtime: { readonly activeEffort: string | null } }>(
@@ -1117,15 +1088,12 @@ describe("Thread status and parent-child delegation", () => {
       "GET",
       `/v1/threads/${turn1.data.threadId}/status`,
     );
-    expect(status.status).toBe(200);
     expect(status.data.runtime.activeEffort).toBe("xhigh");
 
-    // 5. Switching to alpha-2 (max high, defaultEffort=medium) auto-resets incompatible xhigh to medium
-    // so resuming the native session explicitly overrides the old xhigh level instead of retaining it.
+    // 4. Switching to alpha-2 (max high, defaultEffort=medium) resets incompatible xhigh to medium on resume
     const switchModelReset = await api<{
       readonly thread: { readonly model: string | null; readonly effort: string | null };
     }>(app, "PATCH", `/v1/threads/${turn1.data.threadId}/model`, { model: "alpha-2" });
-    expect(switchModelReset.status).toBe(200);
     expect(switchModelReset.data.thread).toMatchObject({ model: "alpha-2", effort: "medium" });
 
     const turn3 = await api<{ readonly reply: string }>(app, "POST", "/v1/ask", {
@@ -1135,7 +1103,7 @@ describe("Thread status and parent-child delegation", () => {
     });
     expect(turn3.data.reply).toBe("echo:third|model=alpha-2|effort=medium");
 
-    // 5b. Resetting effort to default (null) on a resumed thread with known defaultEffort applies medium
+    // 5. Resetting effort to default (null) on a resumed thread explicitly applies model defaultEffort
     await api(app, "PATCH", `/v1/threads/${turn1.data.threadId}/effort`, { effort: "high" });
     await api(app, "POST", "/v1/ask", {
       threadId: turn1.data.threadId,
@@ -1148,7 +1116,6 @@ describe("Thread status and parent-child delegation", () => {
       `/v1/threads/${turn1.data.threadId}/effort`,
       { effort: null },
     );
-    expect(resetResumed.status).toBe(200);
     expect(resetResumed.data.thread.effort).toBe("medium");
 
     const afterReset = await api<{ readonly reply: string }>(app, "POST", "/v1/ask", {
@@ -1158,46 +1125,49 @@ describe("Thread status and parent-child delegation", () => {
     });
     expect(afterReset.data.reply).toBe("echo:after-reset|model=alpha-2|effort=medium");
 
-    // 6. Setting compatible effort ("high") and switching back to alpha-1 preserves effort
-    await api(app, "PATCH", `/v1/threads/${turn1.data.threadId}/effort`, { effort: "high" });
-    const switchModelKeep = await api<{
-      readonly thread: { readonly model: string | null; readonly effort: string | null };
-    }>(app, "PATCH", `/v1/threads/${turn1.data.threadId}/model`, { model: "alpha-1" });
-    expect(switchModelKeep.status).toBe(200);
-    expect(switchModelKeep.data.thread).toMatchObject({ model: "alpha-1", effort: "high" });
-
-    // 7. Combined model + effort override via POST /v1/ask validates effort against the new model
+    // 6. Combined model + effort override via POST /v1/ask validates effort against the new model
     const combined = await api<{ readonly reply: string }>(app, "POST", "/v1/ask", {
       threadId: turn1.data.threadId,
-      model: "alpha-2",
-      effort: "low",
+      model: "alpha-1",
+      effort: "xhigh",
       prompt: "fourth",
       wait: true,
     });
     expect(combined.status).toBe(200);
-    expect(combined.data.reply).toBe("echo:fourth|model=alpha-2|effort=low");
+    expect(combined.data.reply).toBe("echo:fourth|model=alpha-1|effort=xhigh");
 
-    // 7b. Model with effortUnavailableReason preserves effort on switch and allows effort pass-through
+    // 7. effortUnavailableReason preserves effort on switch and defers confirmation to OAR
     const switchUnknown = await api<{
       readonly thread: { readonly model: string | null; readonly effort: string | null };
     }>(app, "PATCH", `/v1/threads/${turn1.data.threadId}/model`, { model: "alpha-4" });
-    expect(switchUnknown.status).toBe(200);
-    expect(switchUnknown.data.thread).toMatchObject({ model: "alpha-4", effort: "low" });
+    expect(switchUnknown.data.thread).toMatchObject({ model: "alpha-4", effort: "xhigh" });
 
-    const setOnUnknown = await api<{ readonly thread: { readonly effort: string | null } }>(
+    // 8. OAR UnsupportedOptionError on effort returns 400 effort_not_supported (not session_resume_failed)
+    rejectEfforts.add("xhigh");
+    const refused = await api<{ readonly error: string; readonly next: string }>(
       app,
-      "PATCH",
-      `/v1/threads/${turn1.data.threadId}/effort`,
-      { effort: "high" },
+      "POST",
+      "/v1/ask",
+      { threadId: turn1.data.threadId, prompt: "try-refused", wait: true },
     );
-    expect(setOnUnknown.status).toBe(200);
-    expect(setOnUnknown.data.thread.effort).toBe("high");
+    expect(refused.status).toBe(400);
+    expect(refused.data.error).toBe("effort_not_supported");
+    expect(refused.data.next).toContain("/effort");
 
-    // 8. Model without effortLevels (and no effortUnavailableReason) clears effort and rejects changes
+    rejectEfforts.delete("xhigh");
+    await api(app, "PATCH", `/v1/threads/${turn1.data.threadId}/effort`, { effort: "low" });
+    const recovered = await api<{ readonly reply: string }>(app, "POST", "/v1/ask", {
+      threadId: turn1.data.threadId,
+      prompt: "recovered",
+      wait: true,
+    });
+    expect(recovered.status).toBe(200);
+    expect(recovered.data.reply).toBe("echo:recovered|model=alpha-4|effort=low");
+
+    // 9. Model without effortLevels (and no effortUnavailableReason) clears effort and rejects changes
     const switchNoEffort = await api<{
       readonly thread: { readonly model: string | null; readonly effort: string | null };
     }>(app, "PATCH", `/v1/threads/${turn1.data.threadId}/model`, { model: "alpha-3" });
-    expect(switchNoEffort.status).toBe(200);
     expect(switchNoEffort.data.thread).toMatchObject({ model: "alpha-3", effort: null });
 
     const unsupportedEffort = await api<{ readonly error: string }>(
@@ -1208,173 +1178,5 @@ describe("Thread status and parent-child delegation", () => {
     );
     expect(unsupportedEffort.status).toBe(400);
     expect(unsupportedEffort.data.error).toBe("effort_not_supported");
-
-    // 9. Changing agent harness without explicit effort clears stale defaultEffort
-    const switchedHarness = await api<{
-      readonly agent: { readonly defaultHarness: string; readonly defaultEffort: string | null };
-    }>(app, "PATCH", "/v1/agents/thinker", { harness: "beta" });
-    expect(switchedHarness.status).toBe(200);
-    expect(switchedHarness.data.agent).toMatchObject({
-      defaultHarness: "beta",
-      defaultEffort: null,
-    });
-  });
-
-  it("serializes concurrent effort/model switches with session open, surfaces OAR option refusals cleanly, passes agent cwd to model listing, and migrates v5 DBs", async () => {
-    const openedEfforts: Array<string | undefined> = [];
-    const listModelsCwds: Array<string | undefined> = [];
-    const rejectEfforts = new Set<string>();
-    const { app } = setupApp({
-      openedEfforts,
-      listModelsCwds,
-      rejectEfforts,
-      delayOpenMs: 40,
-      delayListModelsMs: 30,
-      onTurn: (turn) => {
-        const effort = openedEfforts.at(-1) ?? "default";
-        turn.say(`echo:${turn.input}|model=${turn.options.model ?? "default"}|effort=${effort}`);
-      },
-    });
-    await app.start();
-
-    await api(app, "POST", "/v1/agents", { slug: "coder", name: "Coder", harness: "alpha" });
-
-    // 1. GET /v1/harnesses/:id/models?agent=<slug> passes agentHome as cwd
-    const modelsWithAgent = await api<{ readonly kind: string }>(
-      app,
-      "GET",
-      "/v1/harnesses/alpha/models?agent=coder",
-    );
-    expect(modelsWithAgent.status).toBe(200);
-    expect(listModelsCwds.at(-1)).toBe(app.paths.agentHome("coder"));
-
-    // 2. Concurrent switchModel + switchEffort cannot produce an incompatible (alpha-2, xhigh) pair
-    const created = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
-      agent: "coder",
-      prompt: "seed",
-      wait: true,
-    });
-    const threadId = created.data.threadId;
-
-    const [modelSwitch, effortSwitch] = await Promise.all([
-      api<{ readonly thread?: { readonly model: string | null }; readonly error?: string }>(
-        app,
-        "PATCH",
-        `/v1/threads/${threadId}/model`,
-        { model: "alpha-2" },
-      ),
-      api<{ readonly thread?: { readonly effort: string | null }; readonly error?: string }>(
-        app,
-        "PATCH",
-        `/v1/threads/${threadId}/effort`,
-        { effort: "xhigh" },
-      ),
-    ]);
-    expect(modelSwitch.status).toBe(200);
-    expect(effortSwitch.status).toBe(400);
-    expect(effortSwitch.data.error).toBe("effort_not_supported");
-    expect(app.store.getThread(threadId)).toMatchObject({ model: "alpha-2", effort: null });
-
-    // 3. Concurrent switchEffort while a cold thread is opening applies to the resumed turn cleanly
-    await app.threads.switchModel(threadId, "alpha-1"); // disposes active session so thread is cold
-    const [askDuringRace, switchDuringRace] = await Promise.all([
-      api<{ readonly reply: string }>(app, "POST", "/v1/ask", {
-        threadId,
-        prompt: "race-turn",
-        wait: true,
-      }),
-      api<{ readonly thread: { readonly effort: string | null } }>(
-        app,
-        "PATCH",
-        `/v1/threads/${threadId}/effort`,
-        { effort: "high" },
-      ),
-    ]);
-    expect(askDuringRace.status).toBe(200);
-    expect(switchDuringRace.status === 200 || switchDuringRace.status === 409).toBe(true);
-    if (switchDuringRace.status === 200) {
-      const follow = await api<{ readonly reply: string }>(app, "POST", "/v1/ask", {
-        threadId,
-        prompt: "post-race",
-        wait: true,
-      });
-      expect(follow.data.reply).toBe("echo:post-race|model=alpha-1|effort=high");
-    }
-
-    // 4. OAR UnsupportedOptionError on effort during resume surfaces effort_not_supported (400),
-    // not session_resume_failed (409), and resetting effort recovers the same thread.
-    await api(app, "PATCH", `/v1/threads/${threadId}/effort`, { effort: "xhigh" });
-    rejectEfforts.add("xhigh");
-    const refused = await api<{ readonly error: string; readonly next: string }>(
-      app,
-      "POST",
-      "/v1/ask",
-      { threadId, prompt: "try-refused", wait: true },
-    );
-    expect(refused.status).toBe(400);
-    expect(refused.data.error).toBe("effort_not_supported");
-    expect(refused.data.next).toContain("/effort");
-
-    rejectEfforts.delete("xhigh");
-    await api(app, "PATCH", `/v1/threads/${threadId}/effort`, { effort: "low" });
-    const recovered = await api<{ readonly reply: string }>(app, "POST", "/v1/ask", {
-      threadId,
-      prompt: "recovered",
-      wait: true,
-    });
-    expect(recovered.status).toBe(200);
-    expect(recovered.data.reply).toBe("echo:recovered|model=alpha-1|effort=low");
-
-    // 5. v5 -> v6 migration preserves existing agent, thread, and automation rows with null effort columns
-    const migDir = mkdtempSync(join(tmpdir(), "anva-mig-v5-"));
-    cleanups.push(() => {
-      rmSync(migDir, { recursive: true, force: true });
-      return Promise.resolve();
-    });
-    const dbPath = join(migDir, "anva.db");
-    const raw = new DatabaseSync(dbPath);
-    raw.exec(SCHEMA_MIGRATIONS_SQL);
-    for (const m of MIGRATIONS.filter((x) => x.version <= 5)) {
-      raw.exec(m.sql);
-      raw
-        .prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
-        .run(m.version, 1000);
-    }
-    raw
-      .prepare(
-        "INSERT INTO agents (slug, name, default_harness, default_model, created_at, updated_at) VALUES ('legacy', 'Legacy', 'alpha', 'alpha-1', 1000, 1000)",
-      )
-      .run();
-    raw
-      .prepare(
-        "INSERT INTO threads (id, agent_slug, title, source, harness, model, native_session_id, last_activity_at, created_at, updated_at) VALUES ('th_legacy', 'legacy', 'Old', 'cli', 'alpha', 'alpha-1', 'sess_old', 1000, 1000, 1000)",
-      )
-      .run();
-    raw
-      .prepare(
-        "INSERT INTO automations (id, agent_slug, name, enabled, trigger_type, cron_expr, timezone, prompt, created_at, updated_at) VALUES ('au_legacy', 'legacy', 'Old Auto', 1, 'cron', '0 9 * * *', 'UTC', 'hi', 1000, 1000)",
-      )
-      .run();
-    raw.close();
-
-    const migrated = new AnvaStore(dbPath);
-    try {
-      expect(migrated.getAgent("legacy")).toMatchObject({
-        slug: "legacy",
-        defaultModel: "alpha-1",
-        defaultEffort: null,
-      });
-      expect(migrated.getThread("th_legacy")).toMatchObject({
-        id: "th_legacy",
-        model: "alpha-1",
-        effort: null,
-      });
-      expect(migrated.getAutomation("au_legacy")).toMatchObject({
-        id: "au_legacy",
-        effortOverride: null,
-      });
-    } finally {
-      migrated.close();
-    }
   });
 });

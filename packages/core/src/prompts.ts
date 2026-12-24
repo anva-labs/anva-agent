@@ -41,7 +41,7 @@ function buildRuntimeBlock(ctx: SystemPromptContext): string {
     "",
     "CLI (`anva`; run `--help` for full subcommands such as `agent`, `thread`, `harnesses`):",
     '- `thread search "<query>" --json` / `thread read <thread_id> --tail 20 [--full]` — search or read thread history',
-    "- `thread list [--children]` / `thread status <thread_id>` / `thread effort [<thread_id>] [<level>]` / `thread stop <thread_id>` — list, inspect progress, tune reasoning effort, or abort threads",
+    "- `thread list [--children]` / `thread status <thread_id>` / `thread stop <thread_id>` — list, inspect progress, or abort threads",
     '- `ask [--agent <slug> | --thread <id>] "<prompt>" [--harness <h>] [--model <m>] [--effort <e>] [--wait] [--no-notify]` — start, delegate, or continue a thread. Returns after dispatch and notifies the parent, if set, on completion or failure. Use `--no-notify` to opt out or `--wait` when you need the reply in the same command.',
     '- `channel send --file <path> ["<caption>"]` — send a file or image to the current thread (or pass `<target>`)',
     "- `automation ...` — schedule cron or one-shot tasks (`--help` for options)",

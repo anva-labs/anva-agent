@@ -162,9 +162,7 @@ CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id, last_
   {
     version: 6,
     sql: `
-ALTER TABLE agents ADD COLUMN default_effort TEXT;
 ALTER TABLE threads ADD COLUMN effort TEXT;
-ALTER TABLE automations ADD COLUMN effort_override TEXT;
 `,
   },
 ];

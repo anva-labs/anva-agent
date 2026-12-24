@@ -15,7 +15,6 @@ import {
   type HarnessInputImage,
   isSilentReply,
   loadAgentEnv,
-  resolveNewThreadDefaults,
   setAgentEnvVar,
   type ThreadRecord,
 } from "@anva/core";
@@ -215,14 +214,20 @@ export function createChannelRouter(
       readonly effort?: string | null;
     },
   ): ThreadRecord {
-    const resolved = resolveNewThreadDefaults(agent, overrides);
+    const harnessId = overrides?.harness ?? agent.defaultHarness;
+    const model =
+      overrides?.model !== undefined
+        ? overrides.model
+        : harnessId === agent.defaultHarness
+          ? agent.defaultModel
+          : null;
     const thread = store.createThread({
       agentSlug: agent.slug,
       title: "",
       source: "channel",
-      harness: resolved.harness,
-      model: resolved.model,
-      effort: resolved.effort,
+      harness: harnessId,
+      model,
+      effort: overrides?.effort ?? null,
     });
     store.upsertChannelRoute({
       connectionId: conn.id,
@@ -270,7 +275,7 @@ export function createChannelRouter(
       });
       await channel.sendText(
         target,
-        `Started new thread \`${thread.id}\` (harness=${thread.harness}${thread.model ? `, model=${thread.model}` : ""}${thread.effort ? `, effort=${thread.effort}` : ""}).`,
+        `Started new thread \`${thread.id}\` (harness=${thread.harness}${thread.model ? `, model=${thread.model}` : ""}).`,
       );
       return;
     }
@@ -357,7 +362,7 @@ export function createChannelRouter(
       if (!args) {
         const targetHarness = boundThread?.harness ?? agent.defaultHarness;
         const currentModel = boundThread ? boundThread.model : agent.defaultModel;
-        const currentEffort = boundThread ? boundThread.effort : agent.defaultEffort;
+        const currentEffort = boundThread ? boundThread.effort : null;
         const activeEffort = boundThread
           ? threads.getThreadRuntimeStatus(boundThread.id).activeEffort
           : null;

@@ -29,7 +29,6 @@ const createAgentSchema = z.object({
   name: z.string().min(1),
   harness: z.string().min(1),
   model: z.string().min(1).nullable().optional(),
-  effort: z.string().min(1).nullable().optional(),
   persona: z.string().optional(),
 });
 
@@ -37,7 +36,6 @@ const updateAgentSchema = z.object({
   name: z.string().min(1).optional(),
   harness: z.string().min(1).optional(),
   model: z.string().min(1).nullable().optional(),
-  effort: z.string().min(1).nullable().optional(),
 });
 
 const askSchema = z.object({
@@ -81,7 +79,6 @@ const createAutomationSchema = z.object({
   targetThreadId: z.string().min(1).nullable().optional(),
   harnessOverride: z.string().min(1).nullable().optional(),
   modelOverride: z.string().min(1).nullable().optional(),
-  effortOverride: z.string().min(1).nullable().optional(),
   prompt: z.string().min(1).nullable().optional(),
   deliverTarget: z.string().min(1).nullable().optional(),
 });
@@ -195,15 +192,7 @@ export function createApiApp(deps: ApiDeps): Hono {
 
   app.get("/v1/harnesses/:id/models", async (c) => {
     const id = c.req.param("id");
-    const agentSlug = c.req.query("agent")?.trim();
-    if (agentSlug) {
-      validateSlug(agentSlug);
-      if (!deps.store.getAgent(agentSlug)) {
-        throw new AnvaError("agent_not_found", `Agent "${agentSlug}" was not found.`, 404);
-      }
-    }
-    const cwd = agentSlug ? deps.paths.agentHome(agentSlug) : undefined;
-    const result = await deps.harness.models(id, cwd);
+    const result = await deps.harness.models(id);
     return c.json(result);
   });
 
@@ -236,7 +225,6 @@ export function createApiApp(deps: ApiDeps): Hono {
       name: body.name,
       defaultHarness: body.harness,
       defaultModel: body.model ?? null,
-      defaultEffort: body.effort ?? null,
     });
     return c.json(
       {
@@ -260,16 +248,10 @@ export function createApiApp(deps: ApiDeps): Hono {
         400,
       );
     }
-    const current = deps.store.getAgent(slug);
-    const harnessChanged =
-      current !== null && body.harness !== undefined && body.harness !== current.defaultHarness;
-    const nextDefaultEffort =
-      body.effort !== undefined ? body.effort : harnessChanged ? null : undefined;
     const agent = deps.store.updateAgent(slug, {
       name: body.name,
       defaultHarness: body.harness,
       defaultModel: body.model,
-      defaultEffort: nextDefaultEffort,
     });
     return c.json({
       agent: {
@@ -479,7 +461,6 @@ export function createApiApp(deps: ApiDeps): Hono {
       targetThreadId: body.targetThreadId,
       harnessOverride: body.harnessOverride,
       modelOverride: body.modelOverride,
-      effortOverride: body.effortOverride,
       prompt: body.prompt,
       deliverTarget: body.deliverTarget,
     });

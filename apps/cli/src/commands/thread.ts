@@ -1,6 +1,5 @@
 import {
   AnvaError,
-  type HarnessModelList,
   type ThreadReadResult,
   type ThreadRecord,
   type ThreadRuntimeStatus,
@@ -311,123 +310,14 @@ const threadStatusCommand = defineCommand({
   },
 });
 
-const threadEffortCommand = defineCommand({
-  meta: {
-    name: "effort",
-    description: "Inspect or switch reasoning effort on a thread",
-  },
-  args: {
-    thread: { type: "string", description: "Target thread ID (defaults to ANVA_THREAD_ID)" },
-    json: { type: "boolean", description: "Print structured JSON output" },
-  },
-  async run({ args }) {
-    const rt = getCliRuntime();
-    const conn = resolveConnection(rt.env);
-    const positionals = args._;
-    let threadId: string | undefined;
-    let levelArg: string | undefined;
-
-    if (args.thread?.trim()) {
-      threadId = args.thread.trim();
-      levelArg = positionals[0]?.trim();
-    } else if (positionals[0]?.startsWith("th_")) {
-      threadId = positionals[0];
-      levelArg = positionals[1]?.trim();
-    } else {
-      threadId = rt.env.ANVA_THREAD_ID?.trim();
-      levelArg = positionals[0]?.trim();
-    }
-
-    if (!threadId) {
-      throw new AnvaError(
-        "invalid_args",
-        "Usage: anva thread effort [<thread_id>] [<level|default>] [--thread <id>]",
-      );
-    }
-
-    if (!levelArg) {
-      const status = await apiRequest<ThreadStatusDetail>(
-        conn,
-        "GET",
-        `/v1/threads/${encodeURIComponent(threadId)}/status`,
-      );
-      const { thread, runtime } = status;
-      const models = await apiRequest<HarnessModelList>(
-        conn,
-        "GET",
-        `/v1/harnesses/${encodeURIComponent(thread.harness)}/models?agent=${encodeURIComponent(thread.agentSlug)}`,
-      );
-      const entry =
-        models.kind === "ok"
-          ? thread.model !== null
-            ? models.models.find((m) => m.id === thread.model)
-            : models.models.find((m) => m.isDefault)
-          : undefined;
-      let supportedLine: string;
-      let reason: string | null = null;
-      if (models.kind === "unauthenticated") {
-        reason = models.detail ?? `${thread.harness} is not signed in`;
-        supportedLine = `Supported: (unauthenticated: ${reason})`;
-      } else if (models.kind === "unsupported") {
-        reason = models.reason;
-        supportedLine = `Supported: (unsupported: ${reason})`;
-      } else if (!entry) {
-        reason = `model "${thread.model ?? "(default)"}" not found in ${thread.harness} catalog`;
-        supportedLine = `Supported: (unknown: ${reason})`;
-      } else if (entry.effortLevels && entry.effortLevels.length > 0) {
-        supportedLine = `Supported: ${entry.effortLevels.join(", ")}`;
-      } else if (entry.effortUnavailableReason) {
-        reason = entry.effortUnavailableReason;
-        supportedLine = `Supported: (unavailable: ${reason})`;
-      } else {
-        supportedLine = "Supported: (none)";
-      }
-      const lines = [
-        `Thread: ${thread.id} (${thread.harness}${thread.model ? ` / ${thread.model}` : ""})`,
-        `Effort: ${thread.effort ?? "(model default)"}${runtime.activeEffort ? ` (active: ${runtime.activeEffort})` : ""}`,
-        supportedLine,
-      ];
-      emitResult(
-        args.json,
-        {
-          thread,
-          activeEffort: runtime.activeEffort,
-          catalogKind: models.kind,
-          effortLevels: entry?.effortLevels ?? [],
-          defaultEffort: entry?.defaultEffort ?? null,
-          ...(reason ? { reason } : {}),
-        },
-        lines.join("\n"),
-      );
-      return;
-    }
-
-    const nextEffort = levelArg === "default" || levelArg === "reset" ? null : levelArg;
-    const res = await apiRequest<{ readonly thread: ThreadRecord }>(
-      conn,
-      "PATCH",
-      `/v1/threads/${encodeURIComponent(threadId)}/effort`,
-      { effort: nextEffort },
-    );
-    const summary =
-      nextEffort === null && res.thread.effort !== null
-        ? `Switched thread ${res.thread.id} effort to ${res.thread.effort} (model default)`
-        : nextEffort === null && res.thread.nativeSessionId !== null
-          ? `Cleared thread ${res.thread.id} effort override (existing session may keep its previous level; specify a level explicitly)`
-          : `Switched thread ${res.thread.id} effort to ${res.thread.effort ?? "(model default)"}`;
-    emitResult(args.json, res, summary);
-  },
-});
-
 export const threadCommand = defineCommand({
   meta: {
     name: "thread",
-    description: "Inspect, search, read, rename, tune effort, or stop agent threads",
+    description: "Inspect, search, read, rename, or stop agent threads",
   },
   subCommands: {
     list: threadListCommand,
     rename: threadRenameCommand,
-    effort: threadEffortCommand,
     stop: threadStopCommand,
     read: threadReadCommand,
     search: threadSearchCommand,

@@ -84,13 +84,11 @@ export {
   type ThreadSearchHit,
 } from "./runtime/history-index.ts";
 export {
-  resolveNewThreadDefaults,
   ThreadManager,
   type AskInput,
   type AskResult,
   type ChildCompletionNotice,
   type CompactThreadResult,
-  type ResolvedThreadDefaults,
   type ThreadRuntimeStatus,
   type ThreadStatusDetail,
 } from "./runtime/thread-manager.ts";

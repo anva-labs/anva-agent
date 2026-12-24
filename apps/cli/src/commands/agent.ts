@@ -114,7 +114,7 @@ const agentListCommand = defineCommand({
     }>(conn, "GET", "/v1/agents");
     const lines = res.agents.map(
       (a) =>
-        `${a.slug}\t${a.name}\tharness=${a.defaultHarness}${a.defaultModel ? `\tmodel=${a.defaultModel}` : ""}${a.defaultEffort ? `\teffort=${a.defaultEffort}` : ""}\thome=${a.home}`,
+        `${a.slug}\t${a.name}\tharness=${a.defaultHarness}${a.defaultModel ? `\tmodel=${a.defaultModel}` : ""}\thome=${a.home}`,
     );
     emitResult(
       args.json,
@@ -134,7 +134,6 @@ const agentCreateCommand = defineCommand({
     name: { type: "string", description: "Display name", required: true },
     harness: { type: "string", description: "Default OAR harness ID", required: true },
     model: { type: "string", description: "Default model ID" },
-    effort: { type: "string", description: "Default reasoning effort level" },
     persona: { type: "string", description: "Initial PERSONA.md text" },
     json: { type: "boolean", description: "Print structured JSON output" },
   },
@@ -149,7 +148,6 @@ const agentCreateCommand = defineCommand({
         name: args.name,
         harness: args.harness,
         ...(args.model ? { model: args.model } : {}),
-        ...(args.effort ? { effort: args.effort } : {}),
         ...(args.persona ? { persona: args.persona } : {}),
       },
     );
@@ -171,20 +169,10 @@ const agentUpdateCommand = defineCommand({
     name: { type: "string", description: "New display name" },
     harness: { type: "string", description: "New default harness ID (new threads only)" },
     model: { type: "string", description: "New default model ID" },
-    effort: {
-      type: "string",
-      description: "New default reasoning effort level (use default/reset to clear)",
-    },
     json: { type: "boolean", description: "Print structured JSON output" },
   },
   async run({ args }) {
     const conn = resolveConnection(getCliRuntime().env);
-    const effort =
-      args.effort === undefined
-        ? undefined
-        : args.effort === "default" || args.effort === "reset" || args.effort === ""
-          ? null
-          : args.effort;
     const res = await apiRequest<{ readonly agent: AgentRecord }>(
       conn,
       "PATCH",
@@ -193,7 +181,6 @@ const agentUpdateCommand = defineCommand({
         ...(args.name ? { name: args.name } : {}),
         ...(args.harness ? { harness: args.harness } : {}),
         ...(args.model !== undefined ? { model: args.model } : {}),
-        ...(effort !== undefined ? { effort } : {}),
       },
     );
     emitResult(

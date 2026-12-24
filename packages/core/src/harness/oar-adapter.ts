@@ -402,18 +402,12 @@ export function createOarHarnessAdapter(
               : error.option === "model"
                 ? "model_not_supported"
                 : "unsupported_option";
-          const hint =
-            error.option === "effort"
-              ? ' Adjust or reset it with "/effort" or "anva thread effort".'
-              : error.option === "model"
-                ? ' Adjust or reset it with "/model".'
-                : "";
-          throw new AnvaError(code, `${detail}${hint}`, 400);
+          throw new AnvaError(code, `${detail} Adjust or reset with "/effort" or "/model".`, 400);
         }
         if (error instanceof ModelConfirmationError) {
           throw new AnvaError(
             "model_not_supported",
-            `${detail} Adjust or reset model/effort with "/model" or "/effort".`,
+            `${detail} Adjust or reset with "/model" or "/effort".`,
             400,
           );
         }

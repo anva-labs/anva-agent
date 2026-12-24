@@ -12,10 +12,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { runCli } from "./main.ts";
 
-function createMockHarness(
-  holdTurns?: Promise<void>,
-  modelCwds?: Array<string | undefined>,
-): HarnessAdapter {
+function createMockHarness(holdTurns?: Promise<void>): HarnessAdapter {
   let seq = 0;
   return {
     has: (harnessId) => harnessId === "mock",
@@ -42,9 +39,8 @@ function createMockHarness(
         noEnv: false,
         auth: { kind: "signed_in", account: "local" },
       }),
-    models: (_harnessId, cwd) => {
-      modelCwds?.push(cwd);
-      return Promise.resolve({
+    models: () =>
+      Promise.resolve({
         kind: "ok",
         models: [
           {
@@ -61,8 +57,7 @@ function createMockHarness(
             defaultEffort: "medium",
           },
         ],
-      });
-    },
+      }),
     open: (options: HarnessOpenOptions, callbacks: HarnessSessionCallbacks) => {
       seq += 1;
       const sessionId = options.resume ?? `mock-session-${seq}`;
@@ -669,13 +664,12 @@ describe("@anva/cli", () => {
     expect(harnessesRes.stdout).toContain("Gemini Models · Weekly Limit: 70% left");
   });
 
-  it("supports agent --effort, ask --effort, and thread effort inspect/switch/reset", async () => {
+  it("supports ask --effort and displays effort in thread status and list", async () => {
     const home = mkdtempSync(join(tmpdir(), "anva-cli-effort-"));
-    const modelCwds: Array<string | undefined> = [];
     const app = createAnvaApp({
       home,
       port: 0,
-      harness: createMockHarness(undefined, modelCwds),
+      harness: createMockHarness(),
     });
     await app.start();
     cleanups.push(async () => {
@@ -684,16 +678,11 @@ describe("@anva/cli", () => {
     });
 
     const env = { ANVA_HOME: home };
-
     const created = await runCli(
-      ["agent", "create", "analyst", "--name", "Analyst", "--harness", "mock", "--effort", "high"],
+      ["agent", "create", "analyst", "--name", "Analyst", "--harness", "mock"],
       env,
     );
     expect(created.exitCode, created.stderr).toBe(0);
-
-    const listed = await runCli(["agent", "list"], env);
-    expect(listed.exitCode).toBe(0);
-    expect(listed.stdout).toContain("effort=high");
 
     const askRes = await runCli(
       ["ask", "--agent", "analyst", "Hello", "--effort", "xhigh", "--wait", "--json"],
@@ -703,20 +692,14 @@ describe("@anva/cli", () => {
     const { threadId } = JSON.parse(askRes.stdout) as { readonly threadId: string };
     expect(app.store.getThread(threadId)?.effort).toBe("xhigh");
 
-    // Inspect thread effort without level arg (passes agentHome cwd to harness.models)
-    const inspectRes = await runCli(["thread", "effort", threadId], env);
-    expect(inspectRes.exitCode, inspectRes.stderr).toBe(0);
-    expect(inspectRes.stdout).toContain("Effort: xhigh");
-    expect(inspectRes.stdout).toContain("Supported: low, medium, high, xhigh");
-    expect(modelCwds.at(-1)).toBe(app.paths.agentHome("analyst"));
-
-    // Switch thread effort via CLI
-    const switchRes = await runCli(["thread", "effort", threadId, "low"], env);
+    // Switch effort via ask --thread --effort
+    const switchRes = await runCli(
+      ["ask", "--thread", threadId, "Follow up", "--effort", "low", "--wait"],
+      env,
+    );
     expect(switchRes.exitCode, switchRes.stderr).toBe(0);
-    expect(switchRes.stdout).toContain("low");
     expect(app.store.getThread(threadId)?.effort).toBe("low");
 
-    // Thread status & list display effort
     const statusRes = await runCli(["thread", "status", threadId], env);
     expect(statusRes.exitCode).toBe(0);
     expect(statusRes.stdout).toContain("Effort: low");
@@ -725,15 +708,12 @@ describe("@anva/cli", () => {
     expect(listThreadsRes.exitCode).toBe(0);
     expect(listThreadsRes.stdout).toContain("mock@low");
 
-    // Reset thread effort to default (applies model default "medium" on an existing native session)
-    const resetRes = await runCli(["thread", "effort", threadId, "default"], env);
+    // Reset effort via ask --thread --effort default (applies model default "medium" on resumed session)
+    const resetRes = await runCli(
+      ["ask", "--thread", threadId, "Back to default", "--effort", "default", "--wait"],
+      env,
+    );
     expect(resetRes.exitCode, resetRes.stderr).toBe(0);
-    expect(resetRes.stdout).toContain("medium (model default)");
     expect(app.store.getThread(threadId)?.effort).toBe("medium");
-
-    // Update agent default effort to reset
-    const clearAgent = await runCli(["agent", "update", "analyst", "--effort", "default"], env);
-    expect(clearAgent.exitCode, clearAgent.stderr).toBe(0);
-    expect(app.store.getAgent("analyst")?.defaultEffort).toBeNull();
   });
 });
