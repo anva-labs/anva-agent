@@ -4,6 +4,8 @@ import {
   createPiRuntime,
   createRuntimeRegistry,
   defaultRuntimes,
+  ModelConfirmationError,
+  UnsupportedOptionError,
   type DeliverWhen,
   type Event,
   type FailureClass,
@@ -392,15 +394,36 @@ export function createOarHarnessAdapter(
       try {
         session = await runtime.session(snapshot, sessionOptions);
       } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        if (error instanceof UnsupportedOptionError) {
+          const code =
+            error.option === "effort"
+              ? "effort_not_supported"
+              : error.option === "model"
+                ? "model_not_supported"
+                : "unsupported_option";
+          const hint =
+            error.option === "effort"
+              ? ' Adjust or reset it with "/effort" or "anva thread effort".'
+              : error.option === "model"
+                ? ' Adjust or reset it with "/model".'
+                : "";
+          throw new AnvaError(code, `${detail}${hint}`, 400);
+        }
+        if (error instanceof ModelConfirmationError) {
+          throw new AnvaError(
+            "model_not_supported",
+            `${detail} Adjust or reset model/effort with "/model" or "/effort".`,
+            400,
+          );
+        }
         if (options.resume) {
-          const detail = error instanceof Error ? error.message : String(error);
           throw new AnvaError(
             "session_resume_failed",
             `Failed to resume native session "${options.resume}" (${detail}). Start a new thread with "anva ask --agent <slug> ...".`,
             409,
           );
         }
-        const detail = error instanceof Error ? error.message : String(error);
         throw new AnvaError("harness_open_failed", detail, 502);
       }
 

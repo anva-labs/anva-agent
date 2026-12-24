@@ -1962,18 +1962,17 @@ describe("ChannelRouter + TelegramChannel", () => {
       ),
     );
 
-    // 5. Switching to mock-2 (which lacks xhigh) resets effort to default and notes it
+    // 5. Switching to mock-2 (which lacks xhigh, defaultEffort=medium) resets effort to medium and notes it
     send("/model mock-2");
     await waitFor(() =>
       tg.calls.some(
         (c) =>
-          c.body.message_thread_id === 250 &&
-          richMarkdown(c)?.includes("(effort reset to default)"),
+          c.body.message_thread_id === 250 && richMarkdown(c)?.includes("(effort reset to medium)"),
       ),
     );
-    expect(store.getThread(route.threadId)).toMatchObject({ model: "mock-2", effort: null });
+    expect(store.getThread(route.threadId)).toMatchObject({ model: "mock-2", effort: "medium" });
 
-    // 6. Switch effort to low, then reset with /effort default
+    // 6. Switch effort to low, then reset with /effort default (resolves to model default "medium" on resumed session)
     send("/effort low");
     await waitFor(() => store.getThread(route.threadId)?.effort === "low");
 
@@ -1982,7 +1981,7 @@ describe("ChannelRouter + TelegramChannel", () => {
     expect(delivered.at(-1)).toMatchObject({ model: "mock-2", effort: "low" });
 
     send("/effort default");
-    await waitFor(() => store.getThread(route.threadId)?.effort === null);
+    await waitFor(() => store.getThread(route.threadId)?.effort === "medium");
 
     // 7. Model without effort levels reports unsupported cleanly on /effort
     send("/new alt");

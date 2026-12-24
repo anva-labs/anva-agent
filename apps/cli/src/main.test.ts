@@ -12,7 +12,10 @@ import {
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { runCli } from "./main.ts";
 
-function createMockHarness(holdTurns?: Promise<void>): HarnessAdapter {
+function createMockHarness(
+  holdTurns?: Promise<void>,
+  modelCwds?: Array<string | undefined>,
+): HarnessAdapter {
   let seq = 0;
   return {
     has: (harnessId) => harnessId === "mock",
@@ -39,8 +42,9 @@ function createMockHarness(holdTurns?: Promise<void>): HarnessAdapter {
         noEnv: false,
         auth: { kind: "signed_in", account: "local" },
       }),
-    models: () =>
-      Promise.resolve({
+    models: (_harnessId, cwd) => {
+      modelCwds?.push(cwd);
+      return Promise.resolve({
         kind: "ok",
         models: [
           {
@@ -57,7 +61,8 @@ function createMockHarness(holdTurns?: Promise<void>): HarnessAdapter {
             defaultEffort: "medium",
           },
         ],
-      }),
+      });
+    },
     open: (options: HarnessOpenOptions, callbacks: HarnessSessionCallbacks) => {
       seq += 1;
       const sessionId = options.resume ?? `mock-session-${seq}`;
@@ -666,10 +671,11 @@ describe("@anva/cli", () => {
 
   it("supports agent --effort, ask --effort, and thread effort inspect/switch/reset", async () => {
     const home = mkdtempSync(join(tmpdir(), "anva-cli-effort-"));
+    const modelCwds: Array<string | undefined> = [];
     const app = createAnvaApp({
       home,
       port: 0,
-      harness: createMockHarness(),
+      harness: createMockHarness(undefined, modelCwds),
     });
     await app.start();
     cleanups.push(async () => {
@@ -697,11 +703,12 @@ describe("@anva/cli", () => {
     const { threadId } = JSON.parse(askRes.stdout) as { readonly threadId: string };
     expect(app.store.getThread(threadId)?.effort).toBe("xhigh");
 
-    // Inspect thread effort without level arg
+    // Inspect thread effort without level arg (passes agentHome cwd to harness.models)
     const inspectRes = await runCli(["thread", "effort", threadId], env);
     expect(inspectRes.exitCode, inspectRes.stderr).toBe(0);
     expect(inspectRes.stdout).toContain("Effort: xhigh");
     expect(inspectRes.stdout).toContain("Supported: low, medium, high, xhigh");
+    expect(modelCwds.at(-1)).toBe(app.paths.agentHome("analyst"));
 
     // Switch thread effort via CLI
     const switchRes = await runCli(["thread", "effort", threadId, "low"], env);
@@ -718,10 +725,11 @@ describe("@anva/cli", () => {
     expect(listThreadsRes.exitCode).toBe(0);
     expect(listThreadsRes.stdout).toContain("mock@low");
 
-    // Reset thread effort to default
+    // Reset thread effort to default (applies model default "medium" on an existing native session)
     const resetRes = await runCli(["thread", "effort", threadId, "default"], env);
     expect(resetRes.exitCode, resetRes.stderr).toBe(0);
-    expect(app.store.getThread(threadId)?.effort).toBeNull();
+    expect(resetRes.stdout).toContain("medium (model default)");
+    expect(app.store.getThread(threadId)?.effort).toBe("medium");
 
     // Update agent default effort to reset
     const clearAgent = await runCli(["agent", "update", "analyst", "--effort", "default"], env);

@@ -24,7 +24,41 @@ import {
   isSilentReply,
   wrapInlineSystemContext,
 } from "../prompts.ts";
-import type { AnvaStore, ThreadRecord, ThreadSource, ThreadStatus } from "../store/db.ts";
+import type {
+  AgentRecord,
+  AnvaStore,
+  ThreadRecord,
+  ThreadSource,
+  ThreadStatus,
+} from "../store/db.ts";
+
+export interface ResolvedThreadDefaults {
+  readonly harness: string;
+  readonly model: string | null;
+  readonly effort: string | null;
+}
+
+/** Resolve effective harness, model, and effort for a new thread from an agent's defaults and optional overrides. */
+export function resolveNewThreadDefaults(
+  agent: Pick<AgentRecord, "defaultHarness" | "defaultModel" | "defaultEffort">,
+  overrides?: {
+    readonly harness?: string;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+  },
+): ResolvedThreadDefaults {
+  const harness = overrides?.harness ?? agent.defaultHarness;
+  const sameHarness = harness === agent.defaultHarness;
+  const model =
+    overrides?.model !== undefined ? overrides.model : sameHarness ? agent.defaultModel : null;
+  const effort =
+    overrides?.effort !== undefined
+      ? overrides.effort
+      : sameHarness && model === agent.defaultModel
+        ? agent.defaultEffort
+        : null;
+  return { harness, model, effort };
+}
 
 interface TurnWaiter {
   resolve(result: AskResult): void;
@@ -177,6 +211,7 @@ export class ThreadManager {
   }) => Promise<void>;
   private readonly active = new Map<string, ActiveThread>();
   private readonly opening = new Map<string, Promise<ActiveThread>>();
+  private readonly threadLocks = new Map<string, Promise<void>>();
   private readonly pendingParentNotices = new Map<string, ChildCompletionNotice[]>();
   private readonly backgroundNotes = new Map<string, BackgroundDeliveryNote[]>();
   private readonly flushingParents = new Set<string>();
@@ -275,25 +310,20 @@ export class ThreadManager {
       if (!agent) {
         throw new AnvaError("agent_not_found", `Agent "${input.agentSlug}" was not found.`, 404);
       }
-      const selectedHarness = input.harness ?? agent.defaultHarness;
-      if (!this.harness.has(selectedHarness)) {
+      const resolved = resolveNewThreadDefaults(agent, {
+        harness: input.harness,
+        model: input.model,
+        effort: input.effort,
+      });
+      if (!this.harness.has(resolved.harness)) {
         throw new AnvaError(
           "harness_unknown",
-          `Unknown harness "${selectedHarness}". Run "anva harnesses" to inspect installed harnesses.`,
+          `Unknown harness "${resolved.harness}". Run "anva harnesses" to inspect installed harnesses.`,
           400,
         );
       }
-      const sameDefaultHarness = selectedHarness === agent.defaultHarness;
-      const selectedModel =
-        input.model !== undefined ? input.model : sameDefaultHarness ? agent.defaultModel : null;
-      const selectedEffort =
-        input.effort !== undefined
-          ? input.effort
-          : sameDefaultHarness && selectedModel === agent.defaultModel
-            ? agent.defaultEffort
-            : null;
       if (input.effort !== undefined && input.effort !== null) {
-        await this.validateEffort(selectedHarness, agent.slug, selectedModel, input.effort);
+        await this.validateEffort(resolved.harness, agent.slug, resolved.model, input.effort);
       }
       const [firstLine = ""] = input.prompt.trim().split(/\r?\n/, 1);
       thread = this.store.createThread({
@@ -301,9 +331,9 @@ export class ThreadManager {
         parentThreadId: input.parentThreadId ?? null,
         title: firstLine.slice(0, 80),
         source: input.source ?? "cli",
-        harness: selectedHarness,
-        model: selectedModel,
-        effort: selectedEffort,
+        harness: resolved.harness,
+        model: resolved.model,
+        effort: resolved.effort,
       });
     }
 
@@ -340,6 +370,22 @@ export class ThreadManager {
       };
       void this.deliverSerialized(session, wirePrompt, inputId, waiter, input).catch(reject);
     });
+  }
+
+  private async withThreadLock<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.threadLocks.get(threadId) ?? Promise.resolve();
+    const gate = Promise.withResolvers<void>();
+    const tail = prev.then(() => gate.promise);
+    this.threadLocks.set(threadId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      gate.resolve();
+      if (this.threadLocks.get(threadId) === tail) {
+        this.threadLocks.delete(threadId);
+      }
+    }
   }
 
   private async fetchModelCatalog(harnessId: string, agentSlug: string): Promise<HarnessModelList> {
@@ -401,10 +447,12 @@ export class ThreadManager {
       return;
     }
     if (!entry.effortLevels || entry.effortLevels.length === 0) {
+      if (entry.effortUnavailableReason) {
+        return;
+      }
       throw new AnvaError(
         "effort_not_supported",
-        entry.effortUnavailableReason ??
-          `Model "${entry.id}" on harness "${harnessId}" does not support reasoning effort levels.`,
+        `Model "${entry.id}" on harness "${harnessId}" does not support reasoning effort levels.`,
         400,
       );
     }
@@ -437,75 +485,136 @@ export class ThreadManager {
     model: string | null,
     options?: { readonly effort?: string | null },
   ): Promise<ThreadRecord> {
-    const thread = this.store.getThread(threadId);
-    if (!thread) {
-      throw new AnvaError("thread_not_found", `Thread "${threadId}" was not found.`, 404);
-    }
-
-    const needsCatalog = model !== null || options?.effort !== undefined || thread.effort !== null;
-    const modelList = needsCatalog
-      ? await this.fetchModelCatalog(thread.harness, thread.agentSlug)
-      : null;
-
-    if (model !== null && modelList) {
-      this.assertModelInCatalog(thread.harness, modelList, model);
-    }
-
-    let nextEffort: string | null | undefined;
-    if (options?.effort !== undefined) {
-      if (options.effort !== null && modelList) {
-        this.assertEffortInCatalog(thread.harness, modelList, model, options.effort);
+    return this.withThreadLock(threadId, async () => {
+      const thread = this.store.getThread(threadId);
+      if (!thread) {
+        throw new AnvaError("thread_not_found", `Thread "${threadId}" was not found.`, 404);
       }
-      nextEffort = options.effort;
-    } else if (thread.effort !== null && modelList?.kind === "ok") {
-      const targetEntry =
-        model !== null
-          ? modelList.models.find((m) => m.id === model)
-          : modelList.models.find((m) => m.isDefault);
-      if (targetEntry && !targetEntry.effortLevels?.includes(thread.effort)) {
-        nextEffort = null;
-      }
-    }
 
-    const existing = this.active.get(threadId);
-    if (existing) {
-      if (existing.turnInFlight) {
+      const activeBefore = this.active.get(threadId);
+      if (activeBefore?.turnInFlight) {
         throw new AnvaError(
           "thread_busy",
           `Thread "${threadId}" has an active turn; stop it before switching models.`,
           409,
         );
       }
-      this.active.delete(threadId);
-      await existing.handle.dispose();
-    }
 
-    return this.store.updateThreadModel(threadId, model, nextEffort);
+      const explicitEffort = options?.effort;
+      const mustValidate =
+        model !== null || (explicitEffort !== undefined && explicitEffort !== null);
+      const wantsCatalogForReset =
+        !mustValidate &&
+        (explicitEffort === null ? thread.nativeSessionId !== null : thread.effort !== null);
+
+      let modelList: HarnessModelList | null = null;
+      if (mustValidate) {
+        modelList = await this.fetchModelCatalog(thread.harness, thread.agentSlug);
+      } else if (wantsCatalogForReset) {
+        modelList = await this.fetchModelCatalog(thread.harness, thread.agentSlug).catch(
+          () => null,
+        );
+      }
+
+      if (model !== null && modelList) {
+        this.assertModelInCatalog(thread.harness, modelList, model);
+      }
+
+      const targetEntry =
+        modelList?.kind === "ok"
+          ? model !== null
+            ? modelList.models.find((m) => m.id === model)
+            : modelList.models.find((m) => m.isDefault)
+          : undefined;
+
+      let nextEffort: string | null | undefined;
+      if (explicitEffort !== undefined) {
+        if (explicitEffort !== null) {
+          if (modelList) {
+            this.assertEffortInCatalog(thread.harness, modelList, model, explicitEffort);
+          }
+          nextEffort = explicitEffort;
+        } else {
+          nextEffort =
+            thread.nativeSessionId !== null && targetEntry?.defaultEffort
+              ? targetEntry.defaultEffort
+              : null;
+        }
+      } else if (thread.effort !== null && targetEntry && !targetEntry.effortUnavailableReason) {
+        if (!targetEntry.effortLevels?.includes(thread.effort)) {
+          nextEffort =
+            thread.nativeSessionId !== null && targetEntry.defaultEffort
+              ? targetEntry.defaultEffort
+              : null;
+        }
+      }
+
+      const existing = this.active.get(threadId);
+      if (existing) {
+        if (existing.turnInFlight) {
+          throw new AnvaError(
+            "thread_busy",
+            `Thread "${threadId}" has an active turn; stop it before switching models.`,
+            409,
+          );
+        }
+        this.active.delete(threadId);
+        await existing.handle.dispose();
+      }
+
+      return this.store.updateThreadModel(threadId, model, nextEffort);
+    });
   }
 
   async switchEffort(threadId: string, effort: string | null): Promise<ThreadRecord> {
-    const thread = this.store.getThread(threadId);
-    if (!thread) {
-      throw new AnvaError("thread_not_found", `Thread "${threadId}" was not found.`, 404);
-    }
-    const existing = this.active.get(threadId);
-    if (effort !== null) {
-      await this.validateEffort(thread.harness, thread.agentSlug, thread.model, effort);
-    }
+    return this.withThreadLock(threadId, async () => {
+      const thread = this.store.getThread(threadId);
+      if (!thread) {
+        throw new AnvaError("thread_not_found", `Thread "${threadId}" was not found.`, 404);
+      }
 
-    if (existing) {
-      if (existing.turnInFlight) {
+      const activeBefore = this.active.get(threadId);
+      if (activeBefore?.turnInFlight) {
         throw new AnvaError(
           "thread_busy",
           `Thread "${threadId}" has an active turn; stop it before switching reasoning effort.`,
           409,
         );
       }
-      this.active.delete(threadId);
-      await existing.handle.dispose();
-    }
 
-    return this.store.updateThreadEffort(threadId, effort);
+      let storedEffort: string | null = effort;
+      if (effort !== null) {
+        await this.validateEffort(thread.harness, thread.agentSlug, thread.model, effort);
+      } else if (thread.nativeSessionId !== null) {
+        const modelList = await this.fetchModelCatalog(thread.harness, thread.agentSlug).catch(
+          () => null,
+        );
+        if (modelList?.kind === "ok") {
+          const entry =
+            thread.model !== null
+              ? modelList.models.find((m) => m.id === thread.model)
+              : modelList.models.find((m) => m.isDefault);
+          if (entry?.defaultEffort) {
+            storedEffort = entry.defaultEffort;
+          }
+        }
+      }
+
+      const existing = this.active.get(threadId);
+      if (existing) {
+        if (existing.turnInFlight) {
+          throw new AnvaError(
+            "thread_busy",
+            `Thread "${threadId}" has an active turn; stop it before switching reasoning effort.`,
+            409,
+          );
+        }
+        this.active.delete(threadId);
+        await existing.handle.dispose();
+      }
+
+      return this.store.updateThreadEffort(threadId, storedEffort);
+    });
   }
 
   async stopThread(
@@ -692,21 +801,23 @@ export class ThreadManager {
 
   private async ensureSession(thread: ThreadRecord): Promise<ActiveThread> {
     const existing = this.active.get(thread.id);
-    if (existing) {
+    if (existing && !this.threadLocks.has(thread.id)) {
       return existing;
     }
-    const pendingOpen = this.opening.get(thread.id);
-    if (pendingOpen) {
-      return pendingOpen;
-    }
-
-    const openPromise = this.openSession(thread).finally(() => {
-      if (this.opening.get(thread.id) === openPromise) {
-        this.opening.delete(thread.id);
+    return this.withThreadLock(thread.id, async () => {
+      const currentActive = this.active.get(thread.id);
+      if (currentActive) {
+        return currentActive;
       }
+      const latestThread = this.store.getThread(thread.id) ?? thread;
+      const openPromise = this.openSession(latestThread).finally(() => {
+        if (this.opening.get(thread.id) === openPromise) {
+          this.opening.delete(thread.id);
+        }
+      });
+      this.opening.set(thread.id, openPromise);
+      return openPromise;
     });
-    this.opening.set(thread.id, openPromise);
-    return openPromise;
   }
 
   private async openSession(thread: ThreadRecord): Promise<ActiveThread> {
@@ -856,9 +967,22 @@ export class ThreadManager {
     text: string,
     inputId: string,
     waiter: TurnWaiter | null,
-    { images, deliverWhen, notifyParentThreadId, onDelivered, source }: AskInput,
+    askInput: AskInput,
   ): Promise<number | null> {
+    const { images, deliverWhen, notifyParentThreadId, onDelivered, source } = askInput;
     const run = session.deliverChain.then(async () => {
+      if (this.active.get(session.threadId) !== session) {
+        const latestThread = this.store.getThread(session.threadId);
+        if (!latestThread) {
+          throw new AnvaError(
+            "thread_not_found",
+            `Thread "${session.threadId}" was not found.`,
+            404,
+          );
+        }
+        const freshSession = await this.ensureSession(latestThread);
+        return this.deliverSerialized(freshSession, text, inputId, waiter, askInput);
+      }
       // Pre-arm waiter before awaiting deliver() so fast or microtask turn completions never miss it.
       const preArmed = !session.turnInFlight;
       if (preArmed) {

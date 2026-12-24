@@ -355,7 +355,7 @@ const threadEffortCommand = defineCommand({
       const models = await apiRequest<HarnessModelList>(
         conn,
         "GET",
-        `/v1/harnesses/${encodeURIComponent(thread.harness)}/models`,
+        `/v1/harnesses/${encodeURIComponent(thread.harness)}/models?agent=${encodeURIComponent(thread.agentSlug)}`,
       );
       const entry =
         models.kind === "ok"
@@ -363,20 +363,39 @@ const threadEffortCommand = defineCommand({
             ? models.models.find((m) => m.id === thread.model)
             : models.models.find((m) => m.isDefault)
           : undefined;
+      let supportedLine: string;
+      let reason: string | null = null;
+      if (models.kind === "unauthenticated") {
+        reason = models.detail ?? `${thread.harness} is not signed in`;
+        supportedLine = `Supported: (unauthenticated: ${reason})`;
+      } else if (models.kind === "unsupported") {
+        reason = models.reason;
+        supportedLine = `Supported: (unsupported: ${reason})`;
+      } else if (!entry) {
+        reason = `model "${thread.model ?? "(default)"}" not found in ${thread.harness} catalog`;
+        supportedLine = `Supported: (unknown: ${reason})`;
+      } else if (entry.effortLevels && entry.effortLevels.length > 0) {
+        supportedLine = `Supported: ${entry.effortLevels.join(", ")}`;
+      } else if (entry.effortUnavailableReason) {
+        reason = entry.effortUnavailableReason;
+        supportedLine = `Supported: (unavailable: ${reason})`;
+      } else {
+        supportedLine = "Supported: (none)";
+      }
       const lines = [
         `Thread: ${thread.id} (${thread.harness}${thread.model ? ` / ${thread.model}` : ""})`,
         `Effort: ${thread.effort ?? "(model default)"}${runtime.activeEffort ? ` (active: ${runtime.activeEffort})` : ""}`,
-        ...(entry?.effortLevels && entry.effortLevels.length > 0
-          ? [`Supported: ${entry.effortLevels.join(", ")}`]
-          : ["Supported: (none)"]),
+        supportedLine,
       ];
       emitResult(
         args.json,
         {
           thread,
           activeEffort: runtime.activeEffort,
+          catalogKind: models.kind,
           effortLevels: entry?.effortLevels ?? [],
           defaultEffort: entry?.defaultEffort ?? null,
+          ...(reason ? { reason } : {}),
         },
         lines.join("\n"),
       );
@@ -390,11 +409,13 @@ const threadEffortCommand = defineCommand({
       `/v1/threads/${encodeURIComponent(threadId)}/effort`,
       { effort: nextEffort },
     );
-    emitResult(
-      args.json,
-      res,
-      `Switched thread ${res.thread.id} effort to ${res.thread.effort ?? "(model default)"}`,
-    );
+    const summary =
+      nextEffort === null && res.thread.effort !== null
+        ? `Switched thread ${res.thread.id} effort to ${res.thread.effort} (model default)`
+        : nextEffort === null && res.thread.nativeSessionId !== null
+          ? `Cleared thread ${res.thread.id} effort override (existing session may keep its previous level; specify a level explicitly)`
+          : `Switched thread ${res.thread.id} effort to ${res.thread.effort ?? "(model default)"}`;
+    emitResult(args.json, res, summary);
   },
 });
 

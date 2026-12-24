@@ -15,6 +15,7 @@ import {
   type HarnessInputImage,
   isSilentReply,
   loadAgentEnv,
+  resolveNewThreadDefaults,
   setAgentEnvVar,
   type ThreadRecord,
 } from "@anva/core";
@@ -214,23 +215,14 @@ export function createChannelRouter(
       readonly effort?: string | null;
     },
   ): ThreadRecord {
-    const harnessId = overrides?.harness ?? agent.defaultHarness;
-    const sameHarness = harnessId === agent.defaultHarness;
-    const model =
-      overrides?.model !== undefined ? overrides.model : sameHarness ? agent.defaultModel : null;
-    const effort =
-      overrides?.effort !== undefined
-        ? overrides.effort
-        : sameHarness && model === agent.defaultModel
-          ? agent.defaultEffort
-          : null;
+    const resolved = resolveNewThreadDefaults(agent, overrides);
     const thread = store.createThread({
       agentSlug: agent.slug,
       title: "",
       source: "channel",
-      harness: harnessId,
-      model,
-      effort,
+      harness: resolved.harness,
+      model: resolved.model,
+      effort: resolved.effort,
     });
     store.upsertChannelRoute({
       connectionId: conn.id,
@@ -275,8 +267,6 @@ export function createChannelRouter(
       }
       const thread = createBoundThread(connection, agent, target, {
         harness: harnessId,
-        model: harnessId === agent.defaultHarness ? agent.defaultModel : null,
-        effort: harnessId === agent.defaultHarness ? agent.defaultEffort : null,
       });
       await channel.sendText(
         target,
@@ -339,7 +329,9 @@ export function createChannelRouter(
           const prevEffort = boundThread.effort;
           const updated = await threads.switchModel(boundThread.id, nextModel);
           const effortResetNote =
-            prevEffort !== null && updated.effort === null ? " (effort reset to default)" : "";
+            prevEffort !== null && updated.effort !== prevEffort
+              ? ` (effort reset to ${updated.effort ?? "default"})`
+              : "";
           await channel.sendText(
             target,
             `Switched thread ${updated.id} model to ${updated.model ?? "(harness default)"} (harness=${updated.harness})${effortResetNote}.`,
@@ -414,10 +406,14 @@ export function createChannelRouter(
       try {
         if (boundThread) {
           const updated = await threads.switchEffort(boundThread.id, nextEffort);
-          await channel.sendText(
-            target,
-            `Switched thread ${updated.id} effort to ${updated.effort ?? "(model default)"} (harness=${updated.harness}${updated.model ? `, model=${updated.model}` : ""}).`,
-          );
+          const modelSuffix = updated.model ? `, model=${updated.model}` : "";
+          const replyText =
+            nextEffort === null && updated.effort !== null
+              ? `Switched thread ${updated.id} effort to ${updated.effort} (model default; harness=${updated.harness}${modelSuffix}).`
+              : nextEffort === null && updated.nativeSessionId !== null
+                ? `Cleared thread ${updated.id} effort override (existing session may keep its previous level; pick one explicitly with \`/effort <level>\`).`
+                : `Switched thread ${updated.id} effort to ${updated.effort ?? "(model default)"} (harness=${updated.harness}${modelSuffix}).`;
+          await channel.sendText(target, replyText);
         } else {
           if (nextEffort !== null) {
             await threads.validateEffort(

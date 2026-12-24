@@ -195,7 +195,15 @@ export function createApiApp(deps: ApiDeps): Hono {
 
   app.get("/v1/harnesses/:id/models", async (c) => {
     const id = c.req.param("id");
-    const result = await deps.harness.models(id);
+    const agentSlug = c.req.query("agent")?.trim();
+    if (agentSlug) {
+      validateSlug(agentSlug);
+      if (!deps.store.getAgent(agentSlug)) {
+        throw new AnvaError("agent_not_found", `Agent "${agentSlug}" was not found.`, 404);
+      }
+    }
+    const cwd = agentSlug ? deps.paths.agentHome(agentSlug) : undefined;
+    const result = await deps.harness.models(id, cwd);
     return c.json(result);
   });
 
@@ -252,11 +260,16 @@ export function createApiApp(deps: ApiDeps): Hono {
         400,
       );
     }
+    const current = deps.store.getAgent(slug);
+    const harnessChanged =
+      current !== null && body.harness !== undefined && body.harness !== current.defaultHarness;
+    const nextDefaultEffort =
+      body.effort !== undefined ? body.effort : harnessChanged ? null : undefined;
     const agent = deps.store.updateAgent(slug, {
       name: body.name,
       defaultHarness: body.harness,
       defaultModel: body.model,
-      defaultEffort: body.effort,
+      defaultEffort: nextDefaultEffort,
     });
     return c.json({
       agent: {
