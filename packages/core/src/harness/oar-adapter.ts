@@ -150,6 +150,9 @@ export interface HarnessAdapter {
 const PROBE_TIMEOUT_MS = 15_000;
 const RESUME_OMIT_APPEND_RUNTIMES = new Set(["grok", "factory"]);
 
+// OAR leaves `resumedSessionOptions` omitted for unmeasured runtimes; default to
+// "immediate" for compatibility unless OAR declares "next_compaction" or the
+// runtime explicitly rejects appendSystemPrompt on resume.
 function resolveResumeAppendBehavior(runtime: Runtime): HarnessResumeAppendBehavior {
   if (RESUME_OMIT_APPEND_RUNTIMES.has(runtime.id)) {
     return "omit";
@@ -469,7 +472,9 @@ export function createOarHarnessAdapter(
             callbacks.onUsage?.();
             break;
           case "compaction_ended":
-            callbacks.onCompactionEnded?.(event.outcome);
+            if (event.agentPath.length === 0) {
+              callbacks.onCompactionEnded?.(event.outcome);
+            }
             break;
           case "turn_ended":
             callbacks.onTurnEnded(mapTurnOutcome(event.outcome));

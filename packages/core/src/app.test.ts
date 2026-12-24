@@ -1732,6 +1732,51 @@ describe("noEnv rejection and prompt snapshot freezing", () => {
     expect(mock.opens[1]?.appendSystemPrompt).toContain("# Memory v2");
   });
 
+  it("serializes synchronous ask -> compact and compact -> ask races on a warm idle session", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-warm-ask-compact-race-"));
+    const mock = createPromptCacheHarness({ resumeBehavior: "next_compaction" });
+    const app = createAnvaApp({ home, port: 0, harness: mock.harness });
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+    await app.start();
+
+    await api(app, "POST", "/v1/agents", { slug: "warm", name: "Warm", harness: "cache-mock" });
+    const memPath = join(app.paths.agentHome("warm"), "MEMORY.md");
+    writeFileSync(memPath, "# Memory v1\n", "utf8");
+
+    const t = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
+      agent: "warm",
+      prompt: "warmup",
+      wait: true,
+    });
+
+    // Reverse race: ask fires first on warm idle session, compact fires in the same tick
+    writeFileSync(memPath, "# Memory v2\n", "utf8");
+    const askFirst = app.threads.ask({ threadId: t.data.threadId, prompt: "ask-wins" });
+    const compactSecond = app.threads.compactThread(t.data.threadId);
+
+    await expect(compactSecond).rejects.toMatchObject({ code: "thread_busy", status: 409 });
+    const askResult = await askFirst;
+    expect(askResult.async).toBe(false);
+    expect(mock.compactCalls).toHaveLength(0);
+
+    // Forward race on warm idle session: compact fires first, ask fires in the same tick
+    const compactFirst = app.threads.compactThread(t.data.threadId);
+    const askSecond = app.threads.ask({ threadId: t.data.threadId, prompt: "should-reject" });
+
+    await expect(askSecond).rejects.toMatchObject({ code: "thread_busy", status: 409 });
+    const compactResult = await compactFirst;
+    expect(compactResult.kind).toBe("completed");
+    // Rejected ask must not have persisted a stray user message
+    const storedUsers = app.store
+      .listMessages(t.data.threadId, 20)
+      .filter((m) => m.role === "user")
+      .map((m) => m.content);
+    expect(storedUsers).toEqual(["warmup", "ask-wins"]);
+  });
+
   it("delivers child completion notices after a parent thread finishes manual compaction", async () => {
     const home = mkdtempSync(join(tmpdir(), "anva-parent-compact-notice-"));
     let releaseCompact: (() => void) | null = null;

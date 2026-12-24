@@ -132,7 +132,7 @@ describe("createOarHarnessAdapter", () => {
     ]);
   });
 
-  it("forwards compaction_ended events to onCompactionEnded callback", async () => {
+  it("forwards root compaction_ended events and ignores subagent compactions", async () => {
     const base = scriptedRuntime({
       id: "pi-compact",
       brand: { name: "PiCompact", icon: null },
@@ -173,8 +173,19 @@ describe("createOarHarnessAdapter", () => {
       sessionId: handle.id,
       seq: 1,
       receivedAt: Date.now(),
+      agentPath: ["subagent-1"],
+      spanId: "span-sub",
+    } as unknown as Event);
+    expect(outcomes).toEqual([]);
+
+    emitEvent?.({
+      kind: "compaction_ended",
+      outcome: "completed",
+      sessionId: handle.id,
+      seq: 2,
+      receivedAt: Date.now(),
       agentPath: [],
-      spanId: "span-1",
+      spanId: "span-root",
     } as unknown as Event);
     expect(outcomes).toEqual(["completed"]);
     await handle.dispose();
