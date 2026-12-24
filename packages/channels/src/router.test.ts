@@ -229,7 +229,6 @@ function createFakeHarness(busyTurn?: {
       const queuedNotes: string[] = [];
       const handle: HarnessSessionHandle = {
         id: options.resume ?? `sess_${seq}`,
-        noEnv: false,
         supportsImages: true,
         deliver: (text: string, _inputId: string, images?: readonly HarnessInputImage[]) => {
           delivered.push({ harness: options.harness, text, model, effort, images });
@@ -1256,7 +1255,6 @@ describe("ChannelRouter + TelegramChannel", () => {
         await new Promise((r) => setTimeout(r, 40));
         return {
           id: "slow-sess-1",
-          noEnv: false,
           supportsImages: true,
           deliver: (text) => {
             deliveredTexts.push(text);
@@ -1381,7 +1379,6 @@ describe("ChannelRouter + TelegramChannel", () => {
         callbacksRef = callbacks;
         return Promise.resolve({
           id: "staged-sess-1",
-          noEnv: false,
           supportsImages: false,
           deliver: (text) => {
             deliveredTexts.push(text);
@@ -1590,7 +1587,6 @@ describe("ChannelRouter + TelegramChannel", () => {
         let running = false;
         const handle: HarnessSessionHandle = {
           id: options.resume ?? `sess_${options.harness}`,
-          noEnv: false,
           supportsImages: false,
           deliver: (text) => {
             if (text === "hang") {
@@ -1737,7 +1733,6 @@ describe("ChannelRouter + TelegramChannel", () => {
       open: (_options, callbacks) => {
         const handle: HarnessSessionHandle = {
           id: "silent-sess-1",
-          noEnv: false,
           supportsImages: false,
           deliver: (text) => {
             if (text === "yielded-silent") {
@@ -2028,7 +2023,6 @@ describe("ChannelRouter + TelegramChannel", () => {
         activeCallbacks = callbacks;
         const handle: HarnessSessionHandle = {
           id: "bg-sess-1",
-          noEnv: false,
           supportsImages: false,
           deliver: (text) => {
             if (running) {

@@ -68,9 +68,12 @@ export interface HarnessOpenOptions {
   readonly effort?: string | null;
   readonly cwd: string;
   readonly resume?: string | null;
-  readonly appendSystemPrompt: string;
+  readonly appendSystemPrompt?: string;
   readonly env: Readonly<Record<string, string>>;
 }
+
+export type HarnessResumeAppendBehavior = "immediate" | "next_compaction" | "omit";
+export type HarnessCompactionOutcome = "completed" | "aborted" | "failed";
 
 export interface HarnessTurnEnd {
   readonly kind: "completed" | "aborted" | "failed";
@@ -82,6 +85,7 @@ export interface HarnessSessionCallbacks {
   onTextDelta(text: string): void;
   onToolCallStarted?(toolName: string): void;
   onUsage?(): void;
+  onCompactionEnded?(outcome: HarnessCompactionOutcome): void;
   onTurnEnded(outcome: HarnessTurnEnd): void;
   onExited(reason?: string): void;
 }
@@ -112,7 +116,6 @@ export interface HarnessInputImage {
 
 export interface HarnessSessionHandle {
   readonly id: string;
-  readonly noEnv: boolean;
   readonly noAppendSystemPrompt?: boolean;
   readonly supportsImages: boolean;
   deliver(
@@ -134,6 +137,7 @@ export interface HarnessAdapter {
   has(harnessId: string): boolean;
   refusesEnv(harnessId: string): boolean;
   manualCompaction?(harnessId: string): HarnessManualCompaction | undefined;
+  resumeAppendBehavior?(harnessId: string): HarnessResumeAppendBehavior;
   catalog(): Promise<HarnessStatus[]>;
   probe(harnessId: string): Promise<HarnessStatus>;
   models(harnessId: string, cwd?: string): Promise<HarnessModelList>;
@@ -144,6 +148,15 @@ export interface HarnessAdapter {
 }
 
 const PROBE_TIMEOUT_MS = 15_000;
+const RESUME_OMIT_APPEND_RUNTIMES = new Set(["grok", "factory"]);
+
+function resolveResumeAppendBehavior(runtime: Runtime): HarnessResumeAppendBehavior {
+  if (RESUME_OMIT_APPEND_RUNTIMES.has(runtime.id)) {
+    return "omit";
+  }
+  const provided = runtime.resumedSessionOptions?.appendSystemPrompt?.provided;
+  return provided === "next_compaction" ? "next_compaction" : "immediate";
+}
 
 function selectRuntime(runtime: Runtime): Runtime {
   return runtime.execution === "process" ? runtime.withPlacement("isolated") : runtime;
@@ -317,6 +330,11 @@ export function createOarHarnessAdapter(
       return registry.get(harnessId)?.manualCompaction;
     },
 
+    resumeAppendBehavior(harnessId: string): HarnessResumeAppendBehavior {
+      const rt = registry.get(harnessId);
+      return rt ? resolveResumeAppendBehavior(rt) : "immediate";
+    },
+
     async catalog(): Promise<HarnessStatus[]> {
       const runtimes = registry.list().map(selectRuntime);
       return Promise.all(runtimes.map((runtime) => probeRuntime(runtime)));
@@ -377,18 +395,26 @@ export function createOarHarnessAdapter(
       }
 
       const refused = runtime.refusedSessionOptions ?? {};
-      const noEnv = "env" in refused;
+      if ("env" in refused) {
+        throw new AnvaError(
+          "harness_unsupported",
+          `Harness "${options.harness}" does not support custom environment variables, which Anva requires.`,
+          400,
+        );
+      }
       const canAppendPrompt = !("appendSystemPrompt" in refused);
+      const omitAppendOnResume =
+        Boolean(options.resume) && resolveResumeAppendBehavior(runtime) === "omit";
 
       const sessionOptions: SessionOptions = {
         cwd: options.cwd,
         ...(options.model ? { model: options.model } : {}),
         ...(options.effort ? { effort: options.effort } : {}),
         ...(options.resume ? { resume: options.resume } : {}),
-        ...(canAppendPrompt && options.appendSystemPrompt
+        ...(canAppendPrompt && !omitAppendOnResume && options.appendSystemPrompt
           ? { appendSystemPrompt: options.appendSystemPrompt }
           : {}),
-        ...(!noEnv && Object.keys(options.env).length > 0 ? { env: options.env } : {}),
+        ...(Object.keys(options.env).length > 0 ? { env: options.env } : {}),
       };
 
       let session: Session;
@@ -442,6 +468,9 @@ export function createOarHarnessAdapter(
           case "usage":
             callbacks.onUsage?.();
             break;
+          case "compaction_ended":
+            callbacks.onCompactionEnded?.(event.outcome);
+            break;
           case "turn_ended":
             callbacks.onTurnEnded(mapTurnOutcome(event.outcome));
             break;
@@ -455,7 +484,6 @@ export function createOarHarnessAdapter(
 
       return {
         id: session.id,
-        noEnv,
         noAppendSystemPrompt: !canAppendPrompt,
         supportsImages: session.capabilities.images,
 

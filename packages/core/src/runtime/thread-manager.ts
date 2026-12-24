@@ -3,6 +3,7 @@ import { AnvaError } from "../errors.ts";
 import type {
   HarnessAdapter,
   HarnessCompactResult,
+  HarnessCompactionOutcome,
   HarnessContextUsage,
   HarnessDeliverLanded,
   HarnessDeliverWhen,
@@ -21,6 +22,7 @@ import {
   type ChildCompletionNoticeSummary,
   formatChildNotificationsPrompt,
   formatRecentBackgroundDeliveries,
+  hashPromptSnapshot,
   isSilentReply,
   NO_REPLY_SENTINEL,
   wrapInlineSystemContext,
@@ -48,6 +50,9 @@ interface ActiveThread {
   readonly currentWaiters: TurnWaiter[];
   readonly queuedEntries: QueuedTurnEntry[];
   pendingSystemPrompt: string | null;
+  promptSnapshotHash: string | null;
+  refreshPromptAfterTurn: boolean;
+  manualCompacting: boolean;
   turnInFlight: boolean;
   currentTurnSeq: number;
   turnStartedAt: number | null;
@@ -172,7 +177,6 @@ export class ThreadManager {
   private readonly harness: HarnessAdapter;
   private readonly paths: AnvaPaths;
   private readonly idleTtlMs: number;
-  private readonly cliPath: string;
   private readonly getApiConfig: () => { readonly url: string; readonly token: string };
   private readonly onBackgroundReply?: (input: {
     readonly threadId: string;
@@ -181,6 +185,8 @@ export class ThreadManager {
   }) => Promise<void>;
   private readonly active = new Map<string, ActiveThread>();
   private readonly opening = new Map<string, Promise<ActiveThread>>();
+  private readonly compacting = new Set<string>();
+  private readonly recycling = new Map<string, Promise<void>>();
   private readonly pendingParentNotices = new Map<string, ChildCompletionNotice[]>();
   private readonly backgroundNotes = new Map<string, BackgroundDeliveryNote[]>();
   private readonly flushingParents = new Set<string>();
@@ -191,7 +197,6 @@ export class ThreadManager {
     readonly harness: HarnessAdapter;
     readonly paths: AnvaPaths;
     readonly idleTtlMs?: number;
-    readonly cliPath?: string;
     readonly getApiConfig: () => { readonly url: string; readonly token: string };
     readonly onBackgroundReply?: (input: {
       readonly threadId: string;
@@ -203,7 +208,6 @@ export class ThreadManager {
     this.harness = options.harness;
     this.paths = options.paths;
     this.idleTtlMs = options.idleTtlMs ?? DEFAULT_IDLE_TTL_MS;
-    this.cliPath = options.cliPath ?? "anva";
     this.getApiConfig = options.getApiConfig;
     this.onBackgroundReply = options.onBackgroundReply;
 
@@ -249,6 +253,13 @@ export class ThreadManager {
       if (!existing) {
         throw new AnvaError("thread_not_found", `Thread "${input.threadId}" was not found.`, 404);
       }
+      if (this.compacting.has(existing.id)) {
+        throw new AnvaError(
+          "thread_busy",
+          `Thread "${existing.id}" is compacting; wait for it to finish before sending a message.`,
+          409,
+        );
+      }
       if (input.harness && input.harness !== existing.harness) {
         throw new AnvaError(
           "harness_immutable",
@@ -284,6 +295,13 @@ export class ThreadManager {
         throw new AnvaError(
           "harness_unknown",
           `Unknown harness "${selectedHarness}". Run "anva harnesses" to inspect installed harnesses.`,
+          400,
+        );
+      }
+      if (this.harness.refusesEnv(selectedHarness)) {
+        throw new AnvaError(
+          "harness_unsupported",
+          `Harness "${selectedHarness}" does not support custom environment variables, which Anva requires.`,
           400,
         );
       }
@@ -360,7 +378,11 @@ export class ThreadManager {
   }
 
   private assertIdle(threadId: string, action: string): void {
-    if (this.opening.has(threadId) || this.active.get(threadId)?.turnInFlight) {
+    if (
+      this.opening.has(threadId) ||
+      this.compacting.has(threadId) ||
+      this.active.get(threadId)?.turnInFlight
+    ) {
       throw new AnvaError(
         "thread_busy",
         `Thread "${threadId}" has an active turn; stop it before ${action}.`,
@@ -371,6 +393,10 @@ export class ThreadManager {
 
   private async disposeIdleSession(threadId: string, action: string): Promise<void> {
     this.assertIdle(threadId, action);
+    const pendingRecycle = this.recycling.get(threadId);
+    if (pendingRecycle) {
+      await pendingRecycle;
+    }
     const existing = this.active.get(threadId);
     if (existing) {
       this.active.delete(threadId);
@@ -582,6 +608,18 @@ export class ThreadManager {
       };
     }
 
+    if (this.compacting.has(threadId) || this.opening.has(threadId)) {
+      throw new AnvaError(
+        "thread_busy",
+        `Thread "${threadId}" has an active turn; wait for it to finish or /stop it before compacting.`,
+        409,
+      );
+    }
+    const pendingRecycle = this.recycling.get(threadId);
+    if (pendingRecycle) {
+      await pendingRecycle;
+    }
+
     const existing = this.active.get(threadId);
     if (existing && (existing.turnInFlight || existing.handle.isRunning())) {
       throw new AnvaError(
@@ -598,34 +636,114 @@ export class ThreadManager {
       );
     }
 
-    const session = existing ?? (await this.ensureSession(thread));
-    if (session.turnInFlight || session.handle.isRunning()) {
-      throw new AnvaError(
-        "thread_busy",
-        `Thread "${threadId}" has an active turn; wait for it to finish or /stop it before compacting.`,
-        409,
-      );
-    }
-    if (!session.handle.compact) {
-      return {
-        kind: "unsupported",
-        reason: `Harness "${thread.harness}" does not support manual compaction.`,
-        thread,
-        before: session.handle.contextUsage(),
-        after: session.handle.contextUsage(),
-      };
-    }
+    this.compacting.add(threadId);
+    try {
+      const currentThread = this.store.getThread(threadId) ?? thread;
+      const behavior = this.harness.resumeAppendBehavior?.(currentThread.harness) ?? "immediate";
+      const latestSnapshot = this.buildLatestPromptSnapshot(currentThread.agentSlug);
 
-    const before = session.handle.contextUsage();
-    const outcome = await session.handle.compact();
-    const after = session.handle.contextUsage();
-    session.lastActivityAt = Date.now();
-    return {
-      ...outcome,
-      thread,
-      before,
-      after,
-    };
+      let session: ActiveThread;
+      let stagedNextCompactionSnapshot: { readonly content: string; readonly hash: string } | null =
+        null;
+
+      if (
+        behavior === "next_compaction" &&
+        currentThread.nativeSessionId &&
+        !existing?.handle.noAppendSystemPrompt &&
+        latestSnapshot.hash !== currentThread.promptSnapshotHash
+      ) {
+        if (existing) {
+          this.active.delete(threadId);
+          await existing.handle.dispose();
+        }
+        stagedNextCompactionSnapshot = latestSnapshot;
+        session = await this.openSession(currentThread, {
+          overridePromptSnapshot: latestSnapshot,
+        });
+      } else {
+        session = existing ?? (await this.ensureSession(currentThread));
+      }
+
+      if (session.turnInFlight || session.handle.isRunning()) {
+        throw new AnvaError(
+          "thread_busy",
+          `Thread "${threadId}" has an active turn; wait for it to finish or /stop it before compacting.`,
+          409,
+        );
+      }
+      if (!session.handle.compact) {
+        const usage = session.handle.contextUsage();
+        if (stagedNextCompactionSnapshot) {
+          if (this.active.get(threadId) === session) {
+            this.active.delete(threadId);
+          }
+          await session.handle.dispose().catch(() => {});
+        }
+        return {
+          kind: "unsupported",
+          reason: `Harness "${currentThread.harness}" does not support manual compaction.`,
+          thread: currentThread,
+          before: usage,
+          after: usage,
+        };
+      }
+
+      const before = session.handle.contextUsage();
+      session.manualCompacting = true;
+      let outcome: HarnessCompactResult;
+      try {
+        outcome = await session.handle.compact();
+      } catch (error) {
+        if (stagedNextCompactionSnapshot) {
+          if (this.active.get(threadId) === session) {
+            this.active.delete(threadId);
+          }
+          await session.handle.dispose().catch(() => {});
+        }
+        throw error;
+      } finally {
+        session.manualCompacting = false;
+      }
+      const after = session.handle.contextUsage();
+      session.lastActivityAt = Date.now();
+
+      if (stagedNextCompactionSnapshot) {
+        if (outcome.kind === "completed" && !session.handle.noAppendSystemPrompt) {
+          const savedHash = this.store.bindThreadSession(threadId, {
+            promptSnapshotContent: stagedNextCompactionSnapshot.content,
+          });
+          session.promptSnapshotHash = savedHash;
+        } else {
+          if (this.active.get(threadId) === session) {
+            this.active.delete(threadId);
+          }
+          await session.handle.dispose().catch(() => {});
+        }
+      } else if (
+        outcome.kind === "completed" &&
+        behavior === "immediate" &&
+        !session.handle.noAppendSystemPrompt
+      ) {
+        const postCompactLatest = this.buildLatestPromptSnapshot(currentThread.agentSlug);
+        if (session.promptSnapshotHash !== postCompactLatest.hash) {
+          this.store.setThreadPromptSnapshotHash(threadId, null);
+          if (this.active.get(threadId) === session) {
+            this.active.delete(threadId);
+          }
+          await session.handle.dispose().catch(() => {});
+        }
+      }
+
+      const updatedThread = this.store.getThread(threadId) ?? currentThread;
+      return {
+        ...outcome,
+        thread: updatedThread,
+        before,
+        after,
+      };
+    } finally {
+      this.compacting.delete(threadId);
+    }
   }
 
   getThreadRuntimeStatus(threadId: string): ThreadRuntimeStatus {
@@ -727,7 +845,32 @@ export class ThreadManager {
     );
   }
 
+  private buildLatestPromptSnapshot(agentSlug: string): {
+    readonly content: string;
+    readonly hash: string;
+  } {
+    const agent = this.store.getAgent(agentSlug);
+    if (!agent) {
+      throw new AnvaError("agent_not_found", `Agent "${agentSlug}" was not found.`, 404);
+    }
+    const agentHome = this.paths.agentHome(agent.slug);
+    const agentEnv = loadAgentEnv(agentHome);
+    const content = buildSystemPromptSnapshot({
+      agentSlug: agent.slug,
+      agentName: agent.name,
+      agentHome,
+      persona: readPersona(agentHome),
+      memory: readMemory(agentHome),
+      envNames: agentEnv.names,
+    });
+    return { content, hash: hashPromptSnapshot(content) };
+  }
+
   private async ensureSession(thread: ThreadRecord): Promise<ActiveThread> {
+    const pendingRecycle = this.recycling.get(thread.id);
+    if (pendingRecycle) {
+      await pendingRecycle;
+    }
     const existing = this.active.get(thread.id);
     if (existing) {
       return existing;
@@ -737,7 +880,8 @@ export class ThreadManager {
       return pendingOpen;
     }
 
-    const openPromise = this.openSession(thread).finally(() => {
+    const latestThread = this.store.getThread(thread.id) ?? thread;
+    const openPromise = this.openSession(latestThread).finally(() => {
       if (this.opening.get(thread.id) === openPromise) {
         this.opening.delete(thread.id);
       }
@@ -746,7 +890,12 @@ export class ThreadManager {
     return openPromise;
   }
 
-  private async openSession(thread: ThreadRecord): Promise<ActiveThread> {
+  private async openSession(
+    thread: ThreadRecord,
+    options?: {
+      readonly overridePromptSnapshot?: { readonly content: string; readonly hash: string };
+    },
+  ): Promise<ActiveThread> {
     const agent = this.store.getAgent(thread.agentSlug);
     if (!agent) {
       throw new AnvaError("agent_not_found", `Agent "${thread.agentSlug}" was not found.`, 404);
@@ -754,7 +903,13 @@ export class ThreadManager {
     const agentHome = this.paths.agentHome(agent.slug);
     const agentEnv = loadAgentEnv(agentHome);
     const api = this.getApiConfig();
-    const noEnv = this.harness.refusesEnv(thread.harness);
+    if (this.harness.refusesEnv(thread.harness)) {
+      throw new AnvaError(
+        "harness_unsupported",
+        `Harness "${thread.harness}" does not support custom environment variables, which Anva requires.`,
+        400,
+      );
+    }
 
     const injectedEnv: Record<string, string> = {
       ...agentEnv.vars,
@@ -764,17 +919,42 @@ export class ThreadManager {
       ANVA_THREAD_ID: thread.id,
     };
 
-    const appendSystemPrompt = buildSystemPromptSnapshot({
-      agentSlug: agent.slug,
-      agentName: agent.name,
-      agentHome,
-      persona: readPersona(agentHome),
-      memory: readMemory(agentHome),
-      envNames: agentEnv.names,
-      envVarsForInline: injectedEnv,
-      noEnv,
-      cliPath: this.cliPath,
-    });
+    let appendSystemPrompt: string;
+    let resolvedHash: string;
+    let shouldPersistSnapshot = false;
+
+    if (options?.overridePromptSnapshot) {
+      appendSystemPrompt = options.overridePromptSnapshot.content;
+      resolvedHash = options.overridePromptSnapshot.hash;
+    } else if (thread.promptSnapshotHash) {
+      const saved = this.store.getPromptSnapshot(thread.promptSnapshotHash);
+      if (saved !== null) {
+        appendSystemPrompt = saved;
+        resolvedHash = thread.promptSnapshotHash;
+      } else {
+        appendSystemPrompt = buildSystemPromptSnapshot({
+          agentSlug: agent.slug,
+          agentName: agent.name,
+          agentHome,
+          persona: readPersona(agentHome),
+          memory: readMemory(agentHome),
+          envNames: agentEnv.names,
+        });
+        resolvedHash = hashPromptSnapshot(appendSystemPrompt);
+        shouldPersistSnapshot = true;
+      }
+    } else {
+      appendSystemPrompt = buildSystemPromptSnapshot({
+        agentSlug: agent.slug,
+        agentName: agent.name,
+        agentHome,
+        persona: readPersona(agentHome),
+        memory: readMemory(agentHome),
+        envNames: agentEnv.names,
+      });
+      resolvedHash = hashPromptSnapshot(appendSystemPrompt);
+      shouldPersistSnapshot = true;
+    }
 
     let stateRef: ActiveThread | undefined;
     const handle = await this.harness.open(
@@ -813,6 +993,10 @@ export class ThreadManager {
           if (!stateRef) return;
           this.handleUsageSignal(stateRef);
         },
+        onCompactionEnded: (outcome) => {
+          if (!stateRef) return;
+          this.handleCompactionEnded(stateRef, outcome);
+        },
         onTurnEnded: (outcome) => {
           if (!stateRef) return;
           this.handleTurnEnded(stateRef, outcome);
@@ -823,6 +1007,18 @@ export class ThreadManager {
         },
       },
     );
+
+    const persistSnapshot = shouldPersistSnapshot && !handle.noAppendSystemPrompt;
+    let effectiveHash: string | null = handle.noAppendSystemPrompt ? null : resolvedHash;
+    if (!thread.nativeSessionId || persistSnapshot) {
+      const savedHash = this.store.bindThreadSession(thread.id, {
+        ...(!thread.nativeSessionId ? { nativeSessionId: handle.id } : {}),
+        ...(persistSnapshot ? { promptSnapshotContent: appendSystemPrompt } : {}),
+      });
+      if (persistSnapshot) {
+        effectiveHash = savedHash;
+      }
+    }
 
     const state: ActiveThread = {
       threadId: thread.id,
@@ -835,6 +1031,9 @@ export class ThreadManager {
         !thread.nativeSessionId && handle.noAppendSystemPrompt && appendSystemPrompt
           ? appendSystemPrompt
           : null,
+      promptSnapshotHash: effectiveHash,
+      refreshPromptAfterTurn: false,
+      manualCompacting: false,
       turnInFlight: false,
       currentTurnSeq: thread.turnSeq,
       turnStartedAt: null,
@@ -851,11 +1050,48 @@ export class ThreadManager {
     };
     stateRef = state;
 
-    if (!thread.nativeSessionId) {
-      this.store.setThreadNativeSessionId(thread.id, handle.id);
-    }
     this.active.set(thread.id, state);
     return state;
+  }
+
+  private handleCompactionEnded(session: ActiveThread, outcome: HarnessCompactionOutcome): void {
+    if (
+      outcome !== "completed" ||
+      session.manualCompacting ||
+      session.handle.noAppendSystemPrompt
+    ) {
+      return;
+    }
+    const behavior = this.harness.resumeAppendBehavior?.(session.harness) ?? "immediate";
+    if (behavior !== "immediate") {
+      return;
+    }
+    if (session.turnInFlight || session.queuedEntries.length > 0 || session.handle.isRunning()) {
+      session.refreshPromptAfterTurn = true;
+      return;
+    }
+    this.schedulePromptRefreshRecycle(session);
+  }
+
+  private schedulePromptRefreshRecycle(session: ActiveThread): void {
+    if (this.active.get(session.threadId) !== session) {
+      return;
+    }
+    const latest = this.buildLatestPromptSnapshot(session.agentSlug);
+    if (session.promptSnapshotHash === latest.hash) {
+      return;
+    }
+    this.store.setThreadPromptSnapshotHash(session.threadId, null);
+    this.active.delete(session.threadId);
+    const recyclePromise = session.handle
+      .dispose()
+      .catch(() => {})
+      .finally(() => {
+        if (this.recycling.get(session.threadId) === recyclePromise) {
+          this.recycling.delete(session.threadId);
+        }
+      });
+    this.recycling.set(session.threadId, recyclePromise);
   }
 
   private clearStepYieldTimer(session: ActiveThread): void {
@@ -1105,6 +1341,10 @@ export class ThreadManager {
       this.beginActiveTurn(session, nextEntry.waiter, nextEntry.notifyParentThreadId);
     } else {
       session.turnInFlight = false;
+      if (session.refreshPromptAfterTurn) {
+        session.refreshPromptAfterTurn = false;
+        this.schedulePromptRefreshRecycle(session);
+      }
     }
 
     if (outcome.kind === "completed") {
@@ -1288,7 +1528,12 @@ export class ThreadManager {
   private async evictIdleSessions(): Promise<void> {
     const now = Date.now();
     for (const [threadId, session] of this.active.entries()) {
-      if (session.turnInFlight || session.handle.isRunning()) {
+      if (
+        this.compacting.has(threadId) ||
+        session.manualCompacting ||
+        session.turnInFlight ||
+        session.handle.isRunning()
+      ) {
         continue;
       }
       if (now - session.lastActivityAt >= this.idleTtlMs) {

@@ -1,4 +1,3 @@
-import { resolve } from "node:path";
 import { createChannelRouter } from "@anva/channels";
 import {
   AnvaError,
@@ -31,11 +30,9 @@ export const startCommand = defineCommand({
       return;
     }
 
-    const cliEntry = process.argv[1] ? resolve(process.argv[1]) : "anva";
     const app = createAnvaApp({
       host,
       port,
-      cliPath: cliEntry,
       channels: createChannelRouter,
     });
     const info = await app.start();
