@@ -106,21 +106,23 @@ Root state lives under `~/.anva/` (override with `ANVA_HOME`):
 1. **Resolution precedence** (later overrides earlier): `host process env` -> `~/.anva/agents/<slug>/.env` -> Anva runtime variables (`ANVA_API`, `ANVA_TOKEN`, `ANVA_AGENT_SLUG`, `ANVA_THREAD_ID`).
 2. **Reserved variables blocked in `.env`**: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `PWD`, `OLDPWD`, `TMPDIR`, `TMP`, `TEMP`, `LANG`, `TERM`, `TZ`, `IFS`, `BASH_ENV`, `ENV`, `NODE_OPTIONS`, `NODE_PATH`, and prefixes `LC_`, `DYLD_`, `LD_`, `ANVA_`.
 3. **Secret isolation**: `.env` is parsed via Node's built-in `util.parseEnv`, written atomically with mode `0600`, and edited locally by `anva agent env` without passing secret values over HTTP. The system prompt includes only configured variable **names**, never values.
-4. **Harnesses refusing custom `env`**: When a harness declares `refusedSessionOptions` including `env` (`noEnv`), the prompt builder adds inline `ANVA_*` prefix instructions so in-session CLI invocations still resolve daemon scope.
+4. **Harnesses refusing custom `env`**: Harnesses whose `refusedSessionOptions` include `env` (`noEnv`) are rejected with HTTP 400 (`harness_unsupported`) instead of inlining plaintext `ANVA_TOKEN` into system prompts.
 
 ---
 
 ## SQLite data model and migrations
 
-`AnvaStore` uses Node's built-in `node:sqlite` (`DatabaseSync`) with WAL journaling, foreign keys enabled, `STRICT` tables, and ordered transactional migrations tracked in `schema_migrations` (`SCHEMA_VERSION = 5`). Opening a database created by a newer Anva schema version fails fast with `db_schema_newer`.
+`AnvaStore` uses Node's built-in `node:sqlite` (`DatabaseSync`) with WAL journaling, foreign keys enabled, `STRICT` tables, and ordered transactional migrations tracked in `schema_migrations` (`SCHEMA_VERSION = 7`). Opening a database created by a newer Anva schema version fails fast with `db_schema_newer`.
 
-| Migration | Tables / virtual tables created                                                        | Purpose                                                             |
-| --------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| `v1`      | `agents`, `threads`, `messages`, `messages_fts` (`tokenize='trigram'`) + sync triggers | Agent registry, immutable-harness threads, message log, FTS5 index  |
-| `v2`      | `channel_connections`, `channel_routes`                                                | Telegram bot connections and 1:1 chat/topic-to-thread route mapping |
-| `v3`      | `automations`, `automation_runs`                                                       | Scheduled/one-shot automations, cursors, and execution run history  |
-| `v4`      | `automations` (`DROP COLUMN target_kind`)                                              | Derive target mode from `target_thread_id` (`NULL` vs thread ID)    |
-| `v5`      | `threads` (`parent_thread_id`, `status`, `last_error`, `turn_seq`, turn timestamps)    | Persisted turn lifecycle status and parent-child thread delegation  |
+| Migration | Tables / virtual tables created                                                        | Purpose                                                               |
+| --------- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `v1`      | `agents`, `threads`, `messages`, `messages_fts` (`tokenize='trigram'`) + sync triggers | Agent registry, immutable-harness threads, message log, FTS5 index    |
+| `v2`      | `channel_connections`, `channel_routes`                                                | Telegram bot connections and 1:1 chat/topic-to-thread route mapping   |
+| `v3`      | `automations`, `automation_runs`                                                       | Scheduled/one-shot automations, cursors, and execution run history    |
+| `v4`      | `automations` (`DROP COLUMN target_kind`)                                              | Derive target mode from `target_thread_id` (`NULL` vs thread ID)      |
+| `v5`      | `threads` (`parent_thread_id`, `status`, `last_error`, `turn_seq`, turn timestamps)    | Persisted turn lifecycle status and parent-child thread delegation    |
+| `v6`      | `threads` (`effort`)                                                                   | Per-thread reasoning effort override                                  |
+| `v7`      | `prompt_snapshots`, `threads` (`prompt_snapshot_hash` + index)                         | Content-addressed frozen prompt snapshots for cache-preserving resume |
 
 Full SQL definitions live in [packages/core/src/store/schema.ts](../packages/core/src/store/schema.ts).
 

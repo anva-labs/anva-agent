@@ -602,16 +602,6 @@ export class AnvaStore {
     return hash;
   }
 
-  savePromptSnapshot(content: string): string {
-    const hash = hashPromptSnapshot(content);
-    this.db
-      .prepare(
-        "INSERT OR IGNORE INTO prompt_snapshots (hash, content, created_at) VALUES (?, ?, ?)",
-      )
-      .run(hash, content, Date.now());
-    return hash;
-  }
-
   getPromptSnapshot(hash: string): string | null {
     const row = this.db.prepare("SELECT content FROM prompt_snapshots WHERE hash = ?").get(hash) as
       | SqlRow
