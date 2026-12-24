@@ -30,6 +30,7 @@ function setupApp(
   options: {
     readonly failResumeOn?: Set<string>;
     readonly onTurn?: Parameters<typeof scriptedRuntime>[0]["turn"];
+    readonly openedEfforts?: Array<string | undefined>;
   } = {},
 ): { readonly app: AnvaApp; readonly home: string } {
   const home = mkdtempSync(join(tmpdir(), "anva-app-test-"));
@@ -55,15 +56,33 @@ function setupApp(
     listModels: async () => ({
       kind: "ok",
       models: [
-        { id: "alpha-1", displayName: "Alpha 1", default: true },
-        { id: "alpha-2", displayName: "Alpha 2" },
+        {
+          id: "alpha-1",
+          displayName: "Alpha 1",
+          default: true,
+          effortLevels: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "medium",
+        },
+        {
+          id: "alpha-2",
+          displayName: "Alpha 2",
+          effortLevels: ["low", "medium", "high"],
+          defaultEffort: "medium",
+        },
+        { id: "alpha-3", displayName: "Alpha 3" },
       ],
     }),
-    session: (installation, sessionOptions, context) => {
+    session: async (installation, sessionOptions, context) => {
       if (sessionOptions.resume && options.failResumeOn?.has(sessionOptions.resume)) {
-        return Promise.reject(new Error(`missing session ${sessionOptions.resume}`));
+        throw new Error(`missing session ${sessionOptions.resume}`);
       }
-      return baseAlpha.session(installation, sessionOptions, context);
+      options.openedEfforts?.push(sessionOptions.effort);
+      const { effort, ...baseOptions } = sessionOptions;
+      const session = await baseAlpha.session(installation, baseOptions, context);
+      return {
+        ...session,
+        effort: () => ({ value: effort ?? null, seq: 0 }),
+      };
     },
   };
 
@@ -964,5 +983,156 @@ describe("Thread status and parent-child delegation", () => {
     expect(existsSync(third.paths.restartNotice)).toBe(false);
     expect(sent).toHaveLength(1);
     await third.stop();
+  });
+
+  it("exposes effort levels, validates and switches per-thread effort, and resets incompatible effort on model switch", async () => {
+    const openedEfforts: Array<string | undefined> = [];
+    const { app } = setupApp({
+      openedEfforts,
+      onTurn: (turn) => {
+        const effort = openedEfforts.at(-1) ?? "default";
+        turn.say(`echo:${turn.input}|model=${turn.options.model ?? "default"}|effort=${effort}`);
+      },
+    });
+    await app.start();
+
+    // 1. Model catalog exposes effortLevels & defaultEffort
+    const catalog = await api<{
+      readonly kind: string;
+      readonly models: readonly {
+        readonly id: string;
+        readonly effortLevels?: readonly string[];
+        readonly defaultEffort?: string;
+      }[];
+    }>(app, "GET", "/v1/harnesses/alpha/models");
+    expect(catalog.status).toBe(200);
+    expect(catalog.data.models.find((m) => m.id === "alpha-1")).toMatchObject({
+      effortLevels: ["low", "medium", "high", "xhigh"],
+      defaultEffort: "medium",
+    });
+
+    // 2. Agent default effort propagates to new threads
+    const createdAgent = await api<{
+      readonly agent: { readonly slug: string; readonly defaultEffort: string | null };
+    }>(app, "POST", "/v1/agents", {
+      slug: "thinker",
+      name: "Thinker",
+      harness: "alpha",
+      effort: "high",
+    });
+    expect(createdAgent.status).toBe(201);
+    expect(createdAgent.data.agent.defaultEffort).toBe("high");
+
+    const turn1 = await api<{ readonly threadId: string; readonly reply: string }>(
+      app,
+      "POST",
+      "/v1/ask",
+      { agent: "thinker", prompt: "first", wait: true },
+    );
+    expect(turn1.status).toBe(200);
+    expect(turn1.data.reply).toBe("echo:first|model=default|effort=high");
+
+    // 3. Invalid effort on new thread fails fast without creating a thread
+    const threadsBefore = app.store.listThreads({ agentSlug: "thinker" }).length;
+    const badAsk = await api<{ readonly error: string }>(app, "POST", "/v1/ask", {
+      agent: "thinker",
+      prompt: "bad",
+      effort: "galaxy-brain",
+      wait: true,
+    });
+    expect(badAsk.status).toBe(400);
+    expect(badAsk.data.error).toBe("effort_not_supported");
+    expect(app.store.listThreads({ agentSlug: "thinker" }).length).toBe(threadsBefore);
+
+    // 4. PATCH /v1/threads/:id/effort validates and applies on resume
+    const badSwitch = await api<{ readonly error: string }>(
+      app,
+      "PATCH",
+      `/v1/threads/${turn1.data.threadId}/effort`,
+      { effort: "nope" },
+    );
+    expect(badSwitch.status).toBe(400);
+    expect(badSwitch.data.error).toBe("effort_not_supported");
+
+    const switchXHigh = await api<{ readonly thread: { readonly effort: string | null } }>(
+      app,
+      "PATCH",
+      `/v1/threads/${turn1.data.threadId}/effort`,
+      { effort: "xhigh" },
+    );
+    expect(switchXHigh.status).toBe(200);
+    expect(switchXHigh.data.thread.effort).toBe("xhigh");
+
+    const turn2 = await api<{ readonly reply: string }>(app, "POST", "/v1/ask", {
+      threadId: turn1.data.threadId,
+      prompt: "second",
+      wait: true,
+    });
+    expect(turn2.status).toBe(200);
+    expect(turn2.data.reply).toBe("echo:second|model=default|effort=xhigh");
+
+    const status = await api<{ readonly runtime: { readonly activeEffort: string | null } }>(
+      app,
+      "GET",
+      `/v1/threads/${turn1.data.threadId}/status`,
+    );
+    expect(status.status).toBe(200);
+    expect(status.data.runtime.activeEffort).toBe("xhigh");
+
+    // 5. Switching to alpha-2 (max high) auto-resets incompatible xhigh effort to null
+    const switchModelReset = await api<{
+      readonly thread: { readonly model: string | null; readonly effort: string | null };
+    }>(app, "PATCH", `/v1/threads/${turn1.data.threadId}/model`, { model: "alpha-2" });
+    expect(switchModelReset.status).toBe(200);
+    expect(switchModelReset.data.thread).toMatchObject({ model: "alpha-2", effort: null });
+
+    const turn3 = await api<{ readonly reply: string }>(app, "POST", "/v1/ask", {
+      threadId: turn1.data.threadId,
+      prompt: "third",
+      wait: true,
+    });
+    expect(turn3.data.reply).toBe("echo:third|model=alpha-2|effort=default");
+
+    // 6. Setting compatible effort ("high") and switching back to alpha-1 preserves effort
+    await api(app, "PATCH", `/v1/threads/${turn1.data.threadId}/effort`, { effort: "high" });
+    const switchModelKeep = await api<{
+      readonly thread: { readonly model: string | null; readonly effort: string | null };
+    }>(app, "PATCH", `/v1/threads/${turn1.data.threadId}/model`, { model: "alpha-1" });
+    expect(switchModelKeep.status).toBe(200);
+    expect(switchModelKeep.data.thread).toMatchObject({ model: "alpha-1", effort: "high" });
+
+    // 7. Combined model + effort override via POST /v1/ask validates effort against the new model
+    const combined = await api<{ readonly reply: string }>(app, "POST", "/v1/ask", {
+      threadId: turn1.data.threadId,
+      model: "alpha-2",
+      effort: "low",
+      prompt: "fourth",
+      wait: true,
+    });
+    expect(combined.status).toBe(200);
+    expect(combined.data.reply).toBe("echo:fourth|model=alpha-2|effort=low");
+
+    // 8. Model without effortLevels clears effort on switch and rejects effort changes
+    const switchNoEffort = await api<{
+      readonly thread: { readonly model: string | null; readonly effort: string | null };
+    }>(app, "PATCH", `/v1/threads/${turn1.data.threadId}/model`, { model: "alpha-3" });
+    expect(switchNoEffort.status).toBe(200);
+    expect(switchNoEffort.data.thread).toMatchObject({ model: "alpha-3", effort: null });
+
+    const unsupportedEffort = await api<{ readonly error: string }>(
+      app,
+      "PATCH",
+      `/v1/threads/${turn1.data.threadId}/effort`,
+      { effort: "low" },
+    );
+    expect(unsupportedEffort.status).toBe(400);
+    expect(unsupportedEffort.data.error).toBe("effort_not_supported");
+
+    // 9. Reset effort via PATCH agent
+    const clearedAgent = await api<{
+      readonly agent: { readonly defaultEffort: string | null };
+    }>(app, "PATCH", "/v1/agents/thinker", { effort: null });
+    expect(clearedAgent.status).toBe(200);
+    expect(clearedAgent.data.agent.defaultEffort).toBeNull();
   });
 });

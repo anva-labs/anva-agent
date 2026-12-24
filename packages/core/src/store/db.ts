@@ -10,6 +10,7 @@ export interface AgentRecord {
   readonly name: string;
   readonly defaultHarness: string;
   readonly defaultModel: string | null;
+  readonly defaultEffort: string | null;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -25,6 +26,7 @@ export interface ThreadRecord {
   readonly source: ThreadSource;
   readonly harness: string;
   readonly model: string | null;
+  readonly effort: string | null;
   readonly nativeSessionId: string | null;
   readonly status: ThreadStatus;
   readonly lastError: string | null;
@@ -91,6 +93,7 @@ export interface AutomationRecord {
   readonly targetThreadId: string | null;
   readonly harnessOverride: string | null;
   readonly modelOverride: string | null;
+  readonly effortOverride: string | null;
   readonly prompt: string | null;
   readonly deliverTarget: string | null;
   readonly lastCursorAt: number | null;
@@ -159,6 +162,7 @@ function toAgent(row: SqlRow): AgentRecord {
     name: str(row, "name"),
     defaultHarness: str(row, "default_harness"),
     defaultModel: nullableStr(row, "default_model"),
+    defaultEffort: nullableStr(row, "default_effort"),
     createdAt: num(row, "created_at"),
     updatedAt: num(row, "updated_at"),
   };
@@ -194,6 +198,7 @@ function toThread(row: SqlRow): ThreadRecord {
     source: toThreadSource(str(row, "source")),
     harness: str(row, "harness"),
     model: nullableStr(row, "model"),
+    effort: nullableStr(row, "effort"),
     nativeSessionId: nullableStr(row, "native_session_id"),
     status: toThreadStatus(str(row, "status")),
     lastError: nullableStr(row, "last_error"),
@@ -285,6 +290,7 @@ function toAutomation(row: SqlRow): AutomationRecord {
     targetThreadId: nullableStr(row, "target_thread_id"),
     harnessOverride: nullableStr(row, "harness_override"),
     modelOverride: nullableStr(row, "model_override"),
+    effortOverride: nullableStr(row, "effort_override"),
     prompt: nullableStr(row, "prompt"),
     deliverTarget: nullableStr(row, "deliver_target"),
     lastCursorAt: nullableNum(row, "last_cursor_at"),
@@ -361,6 +367,7 @@ export class AnvaStore {
     readonly name: string;
     readonly defaultHarness: string;
     readonly defaultModel?: string | null;
+    readonly defaultEffort?: string | null;
   }): AgentRecord {
     const existing = this.getAgent(input.slug);
     if (existing) {
@@ -368,16 +375,18 @@ export class AnvaStore {
     }
     const now = Date.now();
     const defaultModel = input.defaultModel ?? null;
+    const defaultEffort = input.defaultEffort ?? null;
     this.db
       .prepare(
-        "INSERT INTO agents (slug, name, default_harness, default_model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO agents (slug, name, default_harness, default_model, default_effort, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
       )
-      .run(input.slug, input.name, input.defaultHarness, defaultModel, now, now);
+      .run(input.slug, input.name, input.defaultHarness, defaultModel, defaultEffort, now, now);
     return {
       slug: input.slug,
       name: input.name,
       defaultHarness: input.defaultHarness,
       defaultModel,
+      defaultEffort,
       createdAt: now,
       updatedAt: now,
     };
@@ -401,6 +410,7 @@ export class AnvaStore {
       readonly name?: string;
       readonly defaultHarness?: string;
       readonly defaultModel?: string | null;
+      readonly defaultEffort?: string | null;
     },
   ): AgentRecord {
     const current = this.getAgent(slug);
@@ -410,12 +420,13 @@ export class AnvaStore {
     const now = Date.now();
     const row = this.db
       .prepare(
-        "UPDATE agents SET name = ?, default_harness = ?, default_model = ?, updated_at = ? WHERE slug = ? RETURNING *",
+        "UPDATE agents SET name = ?, default_harness = ?, default_model = ?, default_effort = ?, updated_at = ? WHERE slug = ? RETURNING *",
       )
       .get(
         patch.name ?? current.name,
         patch.defaultHarness ?? current.defaultHarness,
         patch.defaultModel !== undefined ? patch.defaultModel : current.defaultModel,
+        patch.defaultEffort !== undefined ? patch.defaultEffort : current.defaultEffort,
         now,
         slug,
       ) as SqlRow;
@@ -429,6 +440,7 @@ export class AnvaStore {
     readonly source?: ThreadSource;
     readonly harness: string;
     readonly model?: string | null;
+    readonly effort?: string | null;
   }): ThreadRecord {
     const id = createId("th");
     const now = Date.now();
@@ -436,11 +448,24 @@ export class AnvaStore {
     const title = input.title ?? "";
     const source = input.source ?? "cli";
     const model = input.model ?? null;
+    const effort = input.effort ?? null;
     this.db
       .prepare(
-        "INSERT INTO threads (id, agent_slug, parent_thread_id, title, source, harness, model, native_session_id, status, last_error, turn_seq, last_turn_started_at, last_turn_ended_at, last_activity_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'idle', NULL, 0, NULL, NULL, ?, ?, ?)",
+        "INSERT INTO threads (id, agent_slug, parent_thread_id, title, source, harness, model, effort, native_session_id, status, last_error, turn_seq, last_turn_started_at, last_turn_ended_at, last_activity_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'idle', NULL, 0, NULL, NULL, ?, ?, ?)",
       )
-      .run(id, input.agentSlug, parentThreadId, title, source, input.harness, model, now, now, now);
+      .run(
+        id,
+        input.agentSlug,
+        parentThreadId,
+        title,
+        source,
+        input.harness,
+        model,
+        effort,
+        now,
+        now,
+        now,
+      );
     return {
       id,
       agentSlug: input.agentSlug,
@@ -449,6 +474,7 @@ export class AnvaStore {
       source,
       harness: input.harness,
       model,
+      effort,
       nativeSessionId: null,
       status: "idle",
       lastError: null,
@@ -491,11 +517,30 @@ export class AnvaStore {
     return rows.map(toThread);
   }
 
-  updateThreadModel(id: string, model: string | null): ThreadRecord {
+  updateThreadModel(id: string, model: string | null, effort?: string | null): ThreadRecord {
+    const now = Date.now();
+    const row = (
+      effort !== undefined
+        ? this.db
+            .prepare(
+              "UPDATE threads SET model = ?, effort = ?, updated_at = ? WHERE id = ? RETURNING *",
+            )
+            .get(model, effort, now, id)
+        : this.db
+            .prepare("UPDATE threads SET model = ?, updated_at = ? WHERE id = ? RETURNING *")
+            .get(model, now, id)
+    ) as SqlRow | undefined;
+    if (!row) {
+      throw new AnvaError("thread_not_found", `Thread "${id}" was not found.`, 404);
+    }
+    return toThread(row);
+  }
+
+  updateThreadEffort(id: string, effort: string | null): ThreadRecord {
     const now = Date.now();
     const row = this.db
-      .prepare("UPDATE threads SET model = ?, updated_at = ? WHERE id = ? RETURNING *")
-      .get(model, now, id) as SqlRow | undefined;
+      .prepare("UPDATE threads SET effort = ?, updated_at = ? WHERE id = ? RETURNING *")
+      .get(effort, now, id) as SqlRow | undefined;
     if (!row) {
       throw new AnvaError("thread_not_found", `Thread "${id}" was not found.`, 404);
     }
@@ -843,20 +888,22 @@ export class AnvaStore {
     readonly targetThreadId: string | null;
     readonly harnessOverride: string | null;
     readonly modelOverride: string | null;
+    readonly effortOverride?: string | null;
     readonly prompt: string | null;
     readonly deliverTarget: string | null;
     readonly nextRunAt: number | null;
   }): AutomationRecord {
     const id = createId("au");
     const now = Date.now();
+    const effortOverride = input.effortOverride ?? null;
     this.db
       .prepare(
         `INSERT INTO automations (
           id, agent_slug, name, enabled, trigger_type, cron_expr, run_at, timezone,
           script_command, script_timeout_ms, target_thread_id,
-          harness_override, model_override, prompt, deliver_target,
+          harness_override, model_override, effort_override, prompt, deliver_target,
           last_cursor_at, next_run_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
       )
       .run(
         id,
@@ -872,6 +919,7 @@ export class AnvaStore {
         input.targetThreadId,
         input.harnessOverride,
         input.modelOverride,
+        effortOverride,
         input.prompt,
         input.deliverTarget,
         input.nextRunAt,
@@ -881,6 +929,7 @@ export class AnvaStore {
     return {
       id,
       ...input,
+      effortOverride,
       lastCursorAt: null,
       createdAt: now,
       updatedAt: now,
@@ -930,6 +979,7 @@ export class AnvaStore {
       readonly targetThreadId?: string | null;
       readonly harnessOverride?: string | null;
       readonly modelOverride?: string | null;
+      readonly effortOverride?: string | null;
       readonly prompt?: string | null;
       readonly deliverTarget?: string | null;
       readonly nextRunAt?: number | null;
@@ -945,7 +995,7 @@ export class AnvaStore {
         `UPDATE automations SET
           name = ?, enabled = ?, trigger_type = ?, cron_expr = ?, run_at = ?, timezone = ?,
           script_command = ?, script_timeout_ms = ?, target_thread_id = ?,
-          harness_override = ?, model_override = ?, prompt = ?, deliver_target = ?,
+          harness_override = ?, model_override = ?, effort_override = ?, prompt = ?, deliver_target = ?,
           next_run_at = ?, updated_at = ?
         WHERE id = ?
         RETURNING *`,
@@ -962,6 +1012,7 @@ export class AnvaStore {
         patch.targetThreadId !== undefined ? patch.targetThreadId : cur.targetThreadId,
         patch.harnessOverride !== undefined ? patch.harnessOverride : cur.harnessOverride,
         patch.modelOverride !== undefined ? patch.modelOverride : cur.modelOverride,
+        patch.effortOverride !== undefined ? patch.effortOverride : cur.effortOverride,
         patch.prompt !== undefined ? patch.prompt : cur.prompt,
         patch.deliverTarget !== undefined ? patch.deliverTarget : cur.deliverTarget,
         patch.nextRunAt !== undefined ? patch.nextRunAt : cur.nextRunAt,

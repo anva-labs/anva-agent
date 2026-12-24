@@ -198,6 +198,7 @@ const automationCreateCommand = defineCommand({
     },
     harness: { type: "string", description: "Optional harness override for new_thread" },
     model: { type: "string", description: "Optional model override for new_thread" },
+    effort: { type: "string", description: "Optional reasoning effort override for new_thread" },
     deliver: {
       type: "string",
       description:
@@ -249,6 +250,7 @@ const automationCreateCommand = defineCommand({
         ...(threadId ? { targetThreadId: threadId } : {}),
         ...(args.harness ? { harnessOverride: args.harness } : {}),
         ...(args.model ? { modelOverride: args.model } : {}),
+        ...(args.effort ? { effortOverride: args.effort } : {}),
         ...(args.prompt ? { prompt: args.prompt } : {}),
         ...(deliverTarget !== undefined ? { deliverTarget } : {}),
       },

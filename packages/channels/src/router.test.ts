@@ -156,6 +156,7 @@ function createFakeHarness(busyTurn?: {
     readonly harness: string;
     readonly text: string;
     readonly model: string | null;
+    readonly effort: string | null;
     readonly images?: readonly HarnessInputImage[];
   }> = [];
   let seq = 0;
@@ -200,17 +201,29 @@ function createFakeHarness(busyTurn?: {
           harnessId === "alt"
             ? [
                 { id: "alt-1", name: "Alt 1", isDefault: true },
-                { id: "alt-2", name: "Alt 2" },
+                { id: "alt-2", name: "Alt 2", effortLevels: ["low", "high"], defaultEffort: "low" },
               ]
             : [
-                { id: "mock-1", name: "Mock 1", isDefault: true },
-                { id: "mock-2", name: "Mock 2" },
+                {
+                  id: "mock-1",
+                  name: "Mock 1",
+                  isDefault: true,
+                  effortLevels: ["low", "medium", "high", "xhigh"],
+                  defaultEffort: "medium",
+                },
+                {
+                  id: "mock-2",
+                  name: "Mock 2",
+                  effortLevels: ["low", "medium", "high"],
+                  defaultEffort: "medium",
+                },
               ],
       }),
     open: (options: HarnessOpenOptions, callbacks: HarnessSessionCallbacks) => {
       seq += 1;
       const defaultModel = options.harness === "alt" ? "alt-1" : "mock-1";
       const model = options.model ?? defaultModel;
+      const effort = options.effort ?? null;
       let running = false;
       const steeredNotes: string[] = [];
       const queuedNotes: string[] = [];
@@ -219,7 +232,7 @@ function createFakeHarness(busyTurn?: {
         noEnv: false,
         supportsImages: true,
         deliver: (text: string, _inputId: string, images?: readonly HarnessInputImage[]) => {
-          delivered.push({ harness: options.harness, text, model, images });
+          delivered.push({ harness: options.harness, text, model, effort, images });
           if (running) {
             if (busyTurn?.delivery === "queued") {
               queuedNotes.push(text);
@@ -286,6 +299,7 @@ function createFakeHarness(busyTurn?: {
         dispose: () => Promise.resolve(),
         contextUsage: () => ({ tokens: 1200, contextWindow: 100_000, percent: 1.2 }),
         activeModel: () => model,
+        activeEffort: () => effort,
         isRunning: () => running,
       };
       return Promise.resolve(handle);
@@ -1854,5 +1868,135 @@ describe("ChannelRouter + TelegramChannel", () => {
         .filter((m) => m.role === "assistant")
         .map((m) => m.content),
     ).toEqual(["progress update"]);
+  });
+
+  it("lists and switches reasoning effort via /effort and resets incompatible effort on /model", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-effort-cmd-test-"));
+    const paths = resolveAnvaPaths(home);
+    const store = new AnvaStore(paths.db);
+    const { harness, delivered } = createFakeHarness();
+    const threads = new ThreadManager({
+      store,
+      harness,
+      paths,
+      getApiConfig: () => ({ url: "http://127.0.0.1:1", token: "tok" }),
+    });
+    const tg = createMockTelegramFetch();
+    const router = createChannelRouter(
+      { store, harness, threads, paths },
+      {
+        fetchImpl: tg.fetchImpl,
+        pollTimeoutSec: 1,
+        typingIntervalMs: 5000,
+        toolFlushThrottleMs: 0,
+      },
+    );
+
+    cleanups.push(async () => {
+      await router.stop();
+      await threads.shutdown();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    store.createAgent({ slug: "coder", name: "Coder", defaultHarness: "mock" });
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_BOT_TOKEN", "good-token");
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_ALLOWED_USER_IDS", "42");
+    const conn = await router.connect({ platform: "telegram", agentSlug: "coder" });
+
+    let nextId = 300;
+    const send = (text: string) => {
+      nextId += 1;
+      tg.pushUpdate({
+        update_id: nextId,
+        message: {
+          message_id: nextId,
+          message_thread_id: 250,
+          chat: { id: 42, type: "private" },
+          from: { id: 42, is_bot: false, first_name: "Alice" },
+          date: 4000 + nextId,
+          text,
+        },
+      });
+    };
+
+    // 1. /effort lists available effort levels without creating a thread
+    send("/effort");
+    await waitFor(() =>
+      tg.calls.some(
+        (c) => c.body.message_thread_id === 250 && richMarkdown(c)?.includes("`/effort xhigh`"),
+      ),
+    );
+    const listCall = tg.calls.find(
+      (c) => c.body.message_thread_id === 250 && richMarkdown(c)?.includes("`/effort xhigh`"),
+    )!;
+    expect(richMarkdown(listCall)).toContain("`/effort default` ✓");
+    expect(richMarkdown(listCall)).toContain("`/effort medium` (default)");
+    expect(store.getChannelRoute(conn.id, "42", "250")).toBeNull();
+
+    // 2. Invalid /effort fails without creating a thread
+    send("/effort invalid");
+    await waitFor(() =>
+      tg.calls.some(
+        (c) =>
+          c.body.message_thread_id === 250 && richMarkdown(c)?.includes("Failed to switch effort"),
+      ),
+    );
+    expect(store.getChannelRoute(conn.id, "42", "250")).toBeNull();
+
+    // 3. Valid /effort creates bound thread and delivers with that effort
+    send("/effort xhigh");
+    await waitFor(() => store.getChannelRoute(conn.id, "42", "250") !== null);
+    const route = store.getChannelRoute(conn.id, "42", "250")!;
+    expect(store.getThread(route.threadId)?.effort).toBe("xhigh");
+
+    send("think hard");
+    await waitFor(() => delivered.some((d) => d.text === "think hard"));
+    expect(delivered.at(-1)?.effort).toBe("xhigh");
+
+    // 4. /status reports active effort
+    send("/status");
+    await waitFor(() =>
+      tg.calls.some(
+        (c) => c.body.message_thread_id === 250 && richMarkdown(c)?.includes("Effort: xhigh"),
+      ),
+    );
+
+    // 5. Switching to mock-2 (which lacks xhigh) resets effort to default and notes it
+    send("/model mock-2");
+    await waitFor(() =>
+      tg.calls.some(
+        (c) =>
+          c.body.message_thread_id === 250 &&
+          richMarkdown(c)?.includes("(effort reset to default)"),
+      ),
+    );
+    expect(store.getThread(route.threadId)).toMatchObject({ model: "mock-2", effort: null });
+
+    // 6. Switch effort to low, then reset with /effort default
+    send("/effort low");
+    await waitFor(() => store.getThread(route.threadId)?.effort === "low");
+
+    send("think light");
+    await waitFor(() => delivered.some((d) => d.text === "think light"));
+    expect(delivered.at(-1)).toMatchObject({ model: "mock-2", effort: "low" });
+
+    send("/effort default");
+    await waitFor(() => store.getThread(route.threadId)?.effort === null);
+
+    // 7. Model without effort levels reports unsupported cleanly on /effort
+    send("/new alt");
+    await waitFor(() => {
+      const r = store.getChannelRoute(conn.id, "42", "250");
+      return r !== null && store.getThread(r.threadId)?.harness === "alt";
+    });
+    send("/effort");
+    await waitFor(() =>
+      tg.calls.some(
+        (c) =>
+          c.body.message_thread_id === 250 &&
+          richMarkdown(c)?.includes("does not support configurable reasoning effort"),
+      ),
+    );
   });
 });

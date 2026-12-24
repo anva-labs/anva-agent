@@ -42,7 +42,21 @@ function createMockHarness(holdTurns?: Promise<void>): HarnessAdapter {
     models: () =>
       Promise.resolve({
         kind: "ok",
-        models: [{ id: "mock-1", name: "Mock 1", isDefault: true }],
+        models: [
+          {
+            id: "mock-1",
+            name: "Mock 1",
+            isDefault: true,
+            effortLevels: ["low", "medium", "high", "xhigh"],
+            defaultEffort: "medium",
+          },
+          {
+            id: "mock-2",
+            name: "Mock 2",
+            effortLevels: ["low", "medium", "high"],
+            defaultEffort: "medium",
+          },
+        ],
       }),
     open: (options: HarnessOpenOptions, callbacks: HarnessSessionCallbacks) => {
       seq += 1;
@@ -79,6 +93,7 @@ function createMockHarness(holdTurns?: Promise<void>): HarnessAdapter {
         dispose: () => Promise.resolve(),
         contextUsage: () => null,
         activeModel: () => options.model ?? "mock-1",
+        activeEffort: () => options.effort ?? null,
         isRunning: () => running,
       };
       return Promise.resolve(handle);
@@ -647,5 +662,70 @@ describe("@anva/cli", () => {
     const harnessesRes = await runCli(["harnesses"], env);
     expect(harnessesRes.exitCode, harnessesRes.stderr).toBe(0);
     expect(harnessesRes.stdout).toContain("Gemini Models · Weekly Limit: 70% left");
+  });
+
+  it("supports agent --effort, ask --effort, and thread effort inspect/switch/reset", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-cli-effort-"));
+    const app = createAnvaApp({
+      home,
+      port: 0,
+      harness: createMockHarness(),
+    });
+    await app.start();
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    const env = { ANVA_HOME: home };
+
+    const created = await runCli(
+      ["agent", "create", "analyst", "--name", "Analyst", "--harness", "mock", "--effort", "high"],
+      env,
+    );
+    expect(created.exitCode, created.stderr).toBe(0);
+
+    const listed = await runCli(["agent", "list"], env);
+    expect(listed.exitCode).toBe(0);
+    expect(listed.stdout).toContain("effort=high");
+
+    const askRes = await runCli(
+      ["ask", "--agent", "analyst", "Hello", "--effort", "xhigh", "--wait", "--json"],
+      env,
+    );
+    expect(askRes.exitCode, askRes.stderr).toBe(0);
+    const { threadId } = JSON.parse(askRes.stdout) as { readonly threadId: string };
+    expect(app.store.getThread(threadId)?.effort).toBe("xhigh");
+
+    // Inspect thread effort without level arg
+    const inspectRes = await runCli(["thread", "effort", threadId], env);
+    expect(inspectRes.exitCode, inspectRes.stderr).toBe(0);
+    expect(inspectRes.stdout).toContain("Effort: xhigh");
+    expect(inspectRes.stdout).toContain("Supported: low, medium, high, xhigh");
+
+    // Switch thread effort via CLI
+    const switchRes = await runCli(["thread", "effort", threadId, "low"], env);
+    expect(switchRes.exitCode, switchRes.stderr).toBe(0);
+    expect(switchRes.stdout).toContain("low");
+    expect(app.store.getThread(threadId)?.effort).toBe("low");
+
+    // Thread status & list display effort
+    const statusRes = await runCli(["thread", "status", threadId], env);
+    expect(statusRes.exitCode).toBe(0);
+    expect(statusRes.stdout).toContain("Effort: low");
+
+    const listThreadsRes = await runCli(["thread", "list", "--agent", "analyst"], env);
+    expect(listThreadsRes.exitCode).toBe(0);
+    expect(listThreadsRes.stdout).toContain("mock@low");
+
+    // Reset thread effort to default
+    const resetRes = await runCli(["thread", "effort", threadId, "default"], env);
+    expect(resetRes.exitCode, resetRes.stderr).toBe(0);
+    expect(app.store.getThread(threadId)?.effort).toBeNull();
+
+    // Update agent default effort to reset
+    const clearAgent = await runCli(["agent", "update", "analyst", "--effort", "default"], env);
+    expect(clearAgent.exitCode, clearAgent.stderr).toBe(0);
+    expect(app.store.getAgent("analyst")?.defaultEffort).toBeNull();
   });
 });

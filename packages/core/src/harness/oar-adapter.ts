@@ -50,6 +50,9 @@ export interface HarnessModel {
   readonly name: string;
   readonly isDefault?: boolean;
   readonly disabledReason?: string;
+  readonly effortLevels?: readonly string[];
+  readonly defaultEffort?: string;
+  readonly effortUnavailableReason?: string;
 }
 
 export type HarnessModelList =
@@ -60,6 +63,7 @@ export type HarnessModelList =
 export interface HarnessOpenOptions {
   readonly harness: string;
   readonly model?: string | null;
+  readonly effort?: string | null;
   readonly cwd: string;
   readonly resume?: string | null;
   readonly appendSystemPrompt: string;
@@ -119,6 +123,7 @@ export interface HarnessSessionHandle {
   dispose(): Promise<void>;
   contextUsage(): HarnessContextUsage | null;
   activeModel(): string | null;
+  activeEffort?(): string | null;
   isRunning(): boolean;
 }
 
@@ -345,6 +350,11 @@ export function createOarHarnessAdapter(
           name: m.displayName ?? m.id,
           ...(m.default ? { isDefault: true } : {}),
           ...(m.disabled ? { disabledReason: m.disabled.reason } : {}),
+          ...(m.effortLevels && m.effortLevels.length > 0 ? { effortLevels: m.effortLevels } : {}),
+          ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+          ...(m.effortUnavailableReason
+            ? { effortUnavailableReason: m.effortUnavailableReason }
+            : {}),
         })),
       };
     },
@@ -370,6 +380,7 @@ export function createOarHarnessAdapter(
       const sessionOptions: SessionOptions = {
         cwd: options.cwd,
         ...(options.model ? { model: options.model } : {}),
+        ...(options.effort ? { effort: options.effort } : {}),
         ...(options.resume ? { resume: options.resume } : {}),
         ...(canAppendPrompt && options.appendSystemPrompt
           ? { appendSystemPrompt: options.appendSystemPrompt }
@@ -494,6 +505,10 @@ export function createOarHarnessAdapter(
 
         activeModel(): string | null {
           return session.model().value;
+        },
+
+        activeEffort(): string | null {
+          return session.effort().value;
         },
 
         isRunning(): boolean {

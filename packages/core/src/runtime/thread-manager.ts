@@ -7,6 +7,8 @@ import type {
   HarnessDeliverLanded,
   HarnessDeliverWhen,
   HarnessInputImage,
+  HarnessModel,
+  HarnessModelList,
   HarnessSessionHandle,
   HarnessTurnEnd,
 } from "../harness/oar-adapter.ts";
@@ -68,6 +70,7 @@ export interface AskInput {
   readonly deliverWhen?: HarnessDeliverWhen;
   readonly harness?: string;
   readonly model?: string | null;
+  readonly effort?: string | null;
   readonly async?: boolean;
   readonly source?: ThreadSource;
   readonly images?: readonly HarnessInputImage[];
@@ -94,6 +97,7 @@ export interface ThreadRuntimeStatus {
   readonly active: boolean;
   readonly running: boolean;
   readonly activeModel: string | null;
+  readonly activeEffort: string | null;
   readonly contextUsage: HarnessContextUsage | null;
   readonly currentTool: string | null;
   readonly recentTools: readonly string[];
@@ -249,7 +253,13 @@ export class ThreadManager {
         );
       }
       if (input.model !== undefined && input.model !== existing.model) {
-        thread = await this.switchModel(existing.id, input.model);
+        thread = await this.switchModel(
+          existing.id,
+          input.model,
+          input.effort !== undefined ? { effort: input.effort } : undefined,
+        );
+      } else if (input.effort !== undefined && input.effort !== existing.effort) {
+        thread = await this.switchEffort(existing.id, input.effort);
       } else {
         thread = existing;
       }
@@ -273,7 +283,18 @@ export class ThreadManager {
           400,
         );
       }
-      const selectedModel = input.model !== undefined ? input.model : agent.defaultModel;
+      const sameDefaultHarness = selectedHarness === agent.defaultHarness;
+      const selectedModel =
+        input.model !== undefined ? input.model : sameDefaultHarness ? agent.defaultModel : null;
+      const selectedEffort =
+        input.effort !== undefined
+          ? input.effort
+          : sameDefaultHarness && selectedModel === agent.defaultModel
+            ? agent.defaultEffort
+            : null;
+      if (input.effort !== undefined && input.effort !== null) {
+        await this.validateEffort(selectedHarness, agent.slug, selectedModel, input.effort);
+      }
       const [firstLine = ""] = input.prompt.trim().split(/\r?\n/, 1);
       thread = this.store.createThread({
         agentSlug: agent.slug,
@@ -282,6 +303,7 @@ export class ThreadManager {
         source: input.source ?? "cli",
         harness: selectedHarness,
         model: selectedModel,
+        effort: selectedEffort,
       });
     }
 
@@ -320,7 +342,7 @@ export class ThreadManager {
     });
   }
 
-  async validateModel(harnessId: string, agentSlug: string, model: string): Promise<void> {
+  private async fetchModelCatalog(harnessId: string, agentSlug: string): Promise<HarnessModelList> {
     const agentHome = this.paths.agentHome(agentSlug);
     const modelList = await this.harness.models(harnessId, agentHome);
     if (modelList.kind === "unauthenticated") {
@@ -330,28 +352,119 @@ export class ThreadManager {
         401,
       );
     }
-    if (modelList.kind === "ok") {
-      const match = modelList.models.find((m) => m.id === model);
-      if (!match) {
+    return modelList;
+  }
+
+  private assertModelInCatalog(
+    harnessId: string,
+    modelList: HarnessModelList,
+    model: string,
+  ): HarnessModel | null {
+    if (modelList.kind !== "ok") {
+      return null;
+    }
+    const match = modelList.models.find((m) => m.id === model);
+    if (!match) {
+      throw new AnvaError(
+        "model_not_supported",
+        `Model "${model}" is not supported by harness "${harnessId}".`,
+        400,
+      );
+    }
+    if (match.disabledReason) {
+      throw new AnvaError("model_disabled", match.disabledReason, 400);
+    }
+    return match;
+  }
+
+  private assertEffortInCatalog(
+    harnessId: string,
+    modelList: HarnessModelList,
+    model: string | null,
+    effort: string,
+  ): void {
+    if (modelList.kind !== "ok") {
+      return;
+    }
+    const entry =
+      model !== null
+        ? modelList.models.find((m) => m.id === model)
+        : modelList.models.find((m) => m.isDefault);
+    if (!entry) {
+      if (model !== null) {
         throw new AnvaError(
           "model_not_supported",
           `Model "${model}" is not supported by harness "${harnessId}".`,
           400,
         );
       }
-      if (match.disabledReason) {
-        throw new AnvaError("model_disabled", match.disabledReason, 400);
-      }
+      return;
+    }
+    if (!entry.effortLevels || entry.effortLevels.length === 0) {
+      throw new AnvaError(
+        "effort_not_supported",
+        entry.effortUnavailableReason ??
+          `Model "${entry.id}" on harness "${harnessId}" does not support reasoning effort levels.`,
+        400,
+      );
+    }
+    if (!entry.effortLevels.includes(effort)) {
+      throw new AnvaError(
+        "effort_not_supported",
+        `Effort "${effort}" is not supported by model "${entry.id}" on harness "${harnessId}". Supported levels: ${entry.effortLevels.join(", ")}.`,
+        400,
+      );
     }
   }
 
-  async switchModel(threadId: string, model: string | null): Promise<ThreadRecord> {
+  async validateModel(harnessId: string, agentSlug: string, model: string): Promise<void> {
+    const modelList = await this.fetchModelCatalog(harnessId, agentSlug);
+    this.assertModelInCatalog(harnessId, modelList, model);
+  }
+
+  async validateEffort(
+    harnessId: string,
+    agentSlug: string,
+    model: string | null,
+    effort: string,
+  ): Promise<void> {
+    const modelList = await this.fetchModelCatalog(harnessId, agentSlug);
+    this.assertEffortInCatalog(harnessId, modelList, model, effort);
+  }
+
+  async switchModel(
+    threadId: string,
+    model: string | null,
+    options?: { readonly effort?: string | null },
+  ): Promise<ThreadRecord> {
     const thread = this.store.getThread(threadId);
     if (!thread) {
       throw new AnvaError("thread_not_found", `Thread "${threadId}" was not found.`, 404);
     }
-    if (model !== null) {
-      await this.validateModel(thread.harness, thread.agentSlug, model);
+
+    const needsCatalog = model !== null || options?.effort !== undefined || thread.effort !== null;
+    const modelList = needsCatalog
+      ? await this.fetchModelCatalog(thread.harness, thread.agentSlug)
+      : null;
+
+    if (model !== null && modelList) {
+      this.assertModelInCatalog(thread.harness, modelList, model);
+    }
+
+    let nextEffort: string | null | undefined;
+    if (options?.effort !== undefined) {
+      if (options.effort !== null && modelList) {
+        this.assertEffortInCatalog(thread.harness, modelList, model, options.effort);
+      }
+      nextEffort = options.effort;
+    } else if (thread.effort !== null && modelList?.kind === "ok") {
+      const targetEntry =
+        model !== null
+          ? modelList.models.find((m) => m.id === model)
+          : modelList.models.find((m) => m.isDefault);
+      if (targetEntry && !targetEntry.effortLevels?.includes(thread.effort)) {
+        nextEffort = null;
+      }
     }
 
     const existing = this.active.get(threadId);
@@ -367,7 +480,32 @@ export class ThreadManager {
       await existing.handle.dispose();
     }
 
-    return this.store.updateThreadModel(threadId, model);
+    return this.store.updateThreadModel(threadId, model, nextEffort);
+  }
+
+  async switchEffort(threadId: string, effort: string | null): Promise<ThreadRecord> {
+    const thread = this.store.getThread(threadId);
+    if (!thread) {
+      throw new AnvaError("thread_not_found", `Thread "${threadId}" was not found.`, 404);
+    }
+    const existing = this.active.get(threadId);
+    if (effort !== null) {
+      await this.validateEffort(thread.harness, thread.agentSlug, thread.model, effort);
+    }
+
+    if (existing) {
+      if (existing.turnInFlight) {
+        throw new AnvaError(
+          "thread_busy",
+          `Thread "${threadId}" has an active turn; stop it before switching reasoning effort.`,
+          409,
+        );
+      }
+      this.active.delete(threadId);
+      await existing.handle.dispose();
+    }
+
+    return this.store.updateThreadEffort(threadId, effort);
   }
 
   async stopThread(
@@ -461,6 +599,7 @@ export class ThreadManager {
         active: false,
         running: false,
         activeModel: null,
+        activeEffort: null,
         contextUsage: null,
         currentTool: null,
         recentTools: [],
@@ -474,6 +613,7 @@ export class ThreadManager {
       active: true,
       running,
       activeModel: session.handle.activeModel(),
+      activeEffort: session.handle.activeEffort?.() ?? null,
       contextUsage: session.handle.contextUsage(),
       currentTool: running ? session.currentTool : null,
       recentTools: [...session.recentTools],
@@ -604,6 +744,7 @@ export class ThreadManager {
       {
         harness: thread.harness,
         model: thread.model,
+        effort: thread.effort,
         cwd: agentHome,
         resume: thread.nativeSessionId,
         appendSystemPrompt,

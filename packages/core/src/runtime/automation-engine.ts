@@ -31,6 +31,7 @@ interface AutomationBaseFields {
   readonly targetThreadId: string | null;
   readonly harnessOverride: string | null;
   readonly modelOverride: string | null;
+  readonly effortOverride: string | null;
   readonly prompt: string | null;
   readonly deliverTarget: string | null;
 }
@@ -234,6 +235,7 @@ export class AutomationEngine {
       targetThreadId: resolved.targetThreadId,
       harnessOverride: input.harnessOverride?.trim() || null,
       modelOverride: input.modelOverride?.trim() || null,
+      effortOverride: input.effortOverride?.trim() || null,
       prompt: resolved.prompt,
       deliverTarget: input.deliverTarget?.trim() || null,
       nextRunAt,
@@ -292,6 +294,7 @@ export class AutomationEngine {
       targetThreadId: resolved.targetThreadId,
       ...(patch.harnessOverride !== undefined ? { harnessOverride: patch.harnessOverride } : {}),
       ...(patch.modelOverride !== undefined ? { modelOverride: patch.modelOverride } : {}),
+      ...(patch.effortOverride !== undefined ? { effortOverride: patch.effortOverride } : {}),
       prompt: resolved.prompt,
       ...(patch.deliverTarget !== undefined
         ? { deliverTarget: patch.deliverTarget?.trim() || null }
@@ -581,6 +584,7 @@ export class AutomationEngine {
               agentSlug: automation.agentSlug,
               harness: automation.harnessOverride ?? undefined,
               model: automation.modelOverride ?? undefined,
+              effort: automation.effortOverride ?? undefined,
             }),
         prompt,
         ...(deliveryPrompt ? { deliveryPrompt } : {}),

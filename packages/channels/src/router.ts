@@ -38,7 +38,7 @@ interface ActiveConnection {
   readonly channel: TelegramChannel;
 }
 
-const SLASH_COMMANDS = new Set(["new", "stop", "model", "status", "usage", "compact"]);
+const SLASH_COMMANDS = new Set(["new", "stop", "model", "effort", "status", "usage", "compact"]);
 
 const HARNESS_CLI_ALIASES = new Map([
   ["agy", "antigravity"],
@@ -50,6 +50,7 @@ const TELEGRAM_COMMANDS = [
   { command: "new", description: "Start a new thread (optional: /new <harness>)" },
   { command: "stop", description: "Abort the active turn on this thread" },
   { command: "model", description: "List or switch model on the current harness" },
+  { command: "effort", description: "List or switch reasoning effort on the current model" },
   { command: "status", description: "Show thread harness, model, and context usage" },
   { command: "usage", description: "Show harness auth status and quota windows" },
   { command: "compact", description: "Compact thread context (when supported by harness)" },
@@ -207,14 +208,29 @@ export function createChannelRouter(
     conn: ChannelConnectionRecord,
     agent: AgentRecord,
     target: OutboundTarget,
-    overrides?: { readonly harness?: string; readonly model?: string | null },
+    overrides?: {
+      readonly harness?: string;
+      readonly model?: string | null;
+      readonly effort?: string | null;
+    },
   ): ThreadRecord {
+    const harnessId = overrides?.harness ?? agent.defaultHarness;
+    const sameHarness = harnessId === agent.defaultHarness;
+    const model =
+      overrides?.model !== undefined ? overrides.model : sameHarness ? agent.defaultModel : null;
+    const effort =
+      overrides?.effort !== undefined
+        ? overrides.effort
+        : sameHarness && model === agent.defaultModel
+          ? agent.defaultEffort
+          : null;
     const thread = store.createThread({
       agentSlug: agent.slug,
       title: "",
       source: "channel",
-      harness: overrides?.harness ?? agent.defaultHarness,
-      model: overrides?.model !== undefined ? overrides.model : agent.defaultModel,
+      harness: harnessId,
+      model,
+      effort,
     });
     store.upsertChannelRoute({
       connectionId: conn.id,
@@ -260,10 +276,11 @@ export function createChannelRouter(
       const thread = createBoundThread(connection, agent, target, {
         harness: harnessId,
         model: harnessId === agent.defaultHarness ? agent.defaultModel : null,
+        effort: harnessId === agent.defaultHarness ? agent.defaultEffort : null,
       });
       await channel.sendText(
         target,
-        `Started new thread \`${thread.id}\` (harness=${thread.harness}${thread.model ? `, model=${thread.model}` : ""}).`,
+        `Started new thread \`${thread.id}\` (harness=${thread.harness}${thread.model ? `, model=${thread.model}` : ""}${thread.effort ? `, effort=${thread.effort}` : ""}).`,
       );
       return;
     }
@@ -311,7 +328,7 @@ export function createChannelRouter(
             lines.push(`(${disabledCount} disabled model(s) hidden)`);
           }
         }
-        lines.push("", "To switch harness, run `/new <harness>`.");
+        lines.push("", "To switch effort, run `/effort`. To switch harness, run `/new <harness>`.");
         await channel.sendText(target, lines.join("  \n"));
         return;
       }
@@ -319,10 +336,13 @@ export function createChannelRouter(
       const nextModel = args === "default" || args === "reset" ? null : args;
       try {
         if (boundThread) {
+          const prevEffort = boundThread.effort;
           const updated = await threads.switchModel(boundThread.id, nextModel);
+          const effortResetNote =
+            prevEffort !== null && updated.effort === null ? " (effort reset to default)" : "";
           await channel.sendText(
             target,
-            `Switched thread ${updated.id} model to ${updated.model ?? "(harness default)"} (harness=${updated.harness}).`,
+            `Switched thread ${updated.id} model to ${updated.model ?? "(harness default)"} (harness=${updated.harness})${effortResetNote}.`,
           );
         } else {
           if (nextModel !== null) {
@@ -341,6 +361,85 @@ export function createChannelRouter(
       return;
     }
 
+    if (command === "effort") {
+      if (!args) {
+        const targetHarness = boundThread?.harness ?? agent.defaultHarness;
+        const currentModel = boundThread ? boundThread.model : agent.defaultModel;
+        const currentEffort = boundThread ? boundThread.effort : agent.defaultEffort;
+        const activeEffort = boundThread
+          ? threads.getThreadRuntimeStatus(boundThread.id).activeEffort
+          : null;
+        const list = await harness.models(targetHarness, paths.agentHome(agent.slug));
+        const modelEntry =
+          list.kind === "ok"
+            ? currentModel !== null
+              ? list.models.find((m) => m.id === currentModel)
+              : list.models.find((m) => m.isDefault)
+            : undefined;
+        const effortDisplay =
+          currentEffort ??
+          (activeEffort ? `(model default; active: ${activeEffort})` : "(model default)");
+        const lines = [
+          `Harness: ${targetHarness}`,
+          `Model: ${currentModel ?? modelEntry?.id ?? "(harness default)"}`,
+          `Current effort: ${effortDisplay}`,
+        ];
+        if (list.kind === "unauthenticated") {
+          lines.push(
+            `(${targetHarness} is not signed in: ${list.detail ?? "please sign in first"})`,
+          );
+        } else if (list.kind === "unsupported") {
+          lines.push(`(${list.reason})`);
+        } else if (!modelEntry) {
+          lines.push(
+            `(could not match model "${currentModel ?? "(default)"}" in ${targetHarness} catalog)`,
+          );
+        } else if (!modelEntry.effortLevels || modelEntry.effortLevels.length === 0) {
+          lines.push(
+            `(${modelEntry.effortUnavailableReason ?? `model "${modelEntry.id}" does not support configurable reasoning effort`})`,
+          );
+        } else {
+          lines.push("", `\`/effort default\`${currentEffort === null ? " ✓" : ""}`);
+          for (const level of modelEntry.effortLevels) {
+            const defTag = modelEntry.defaultEffort === level ? " (default)" : "";
+            const activeTag = currentEffort === level ? " ✓" : "";
+            lines.push(`\`/effort ${level}\`${defTag}${activeTag}`);
+          }
+        }
+        await channel.sendText(target, lines.join("  \n"));
+        return;
+      }
+
+      const nextEffort = args === "default" || args === "reset" ? null : args;
+      try {
+        if (boundThread) {
+          const updated = await threads.switchEffort(boundThread.id, nextEffort);
+          await channel.sendText(
+            target,
+            `Switched thread ${updated.id} effort to ${updated.effort ?? "(model default)"} (harness=${updated.harness}${updated.model ? `, model=${updated.model}` : ""}).`,
+          );
+        } else {
+          if (nextEffort !== null) {
+            await threads.validateEffort(
+              agent.defaultHarness,
+              agent.slug,
+              agent.defaultModel,
+              nextEffort,
+            );
+          }
+          const created = createBoundThread(connection, agent, target, { effort: nextEffort });
+          await channel.sendText(
+            target,
+            `Switched thread ${created.id} effort to ${created.effort ?? "(model default)"} (harness=${created.harness}${created.model ? `, model=${created.model}` : ""}).`,
+          );
+        }
+      } catch (error) {
+        const msg = error instanceof AnvaError ? error.next : String(error);
+        await channel.sendText(target, `Failed to switch effort: ${msg}`);
+      }
+      return;
+    }
+
     if (command === "status") {
       if (!boundThread) {
         await channel.sendText(
@@ -352,6 +451,7 @@ export function createChannelRouter(
       const rt = threads.getThreadRuntimeStatus(boundThread.id);
       const state = rt.running ? "running" : boundThread.status;
       const modelDisplay = rt.activeModel ?? boundThread.model ?? "(default)";
+      const effortDisplay = rt.activeEffort ?? boundThread.effort ?? "(default)";
       const ctxDisplay =
         rt.contextUsage && rt.contextUsage.tokens !== null
           ? `${rt.contextUsage.tokens}${rt.contextUsage.contextWindow ? ` / ${rt.contextUsage.contextWindow}` : ""}${rt.contextUsage.percent !== null ? ` (${Math.round(rt.contextUsage.percent)}%)` : ""}`
@@ -363,6 +463,7 @@ export function createChannelRouter(
           `Thread: ${boundThread.id}`,
           `Harness: ${boundThread.harness}`,
           `Model: ${modelDisplay}`,
+          `Effort: ${effortDisplay}`,
           `State: ${state}`,
           `Context: ${ctxDisplay}`,
         ].join("  \n"),

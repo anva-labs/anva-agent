@@ -65,13 +65,15 @@ Inside an active session, `<target>` defaults to `$ANVA_THREAD_ID`; explicitly p
 
 ### Slash commands (zero model tokens)
 
-| Command          | Behavior                                                                            |
-| ---------------- | ----------------------------------------------------------------------------------- |
-| `/new [harness]` | Unbind the current thread (or start a fresh thread on `<harness>`)                  |
-| `/stop`          | Abort the active turn on the current thread                                         |
-| `/model [model]` | List `/model <id>` options for the current harness, or switch to `<id>` / `default` |
-| `/status`        | Display the thread's harness, model, runtime state, and context usage               |
-| `/usage`         | Query harness auth status and subscription quota windows                            |
+| Command           | Behavior                                                                                 |
+| ----------------- | ---------------------------------------------------------------------------------------- |
+| `/new [harness]`  | Unbind the current thread (or start a fresh thread on `<harness>`)                       |
+| `/stop`           | Abort the active turn on the current thread                                              |
+| `/model [model]`  | List `/model <id>` options for the current harness, or switch to `<id>` / `default`      |
+| `/effort [level]` | List `/effort <level>` options for the current model, or switch to `<level>` / `default` |
+| `/status`         | Display the thread's harness, model, reasoning effort, runtime state, and context usage  |
+| `/usage`          | Query harness auth status and subscription quota windows                                 |
+| `/compact`        | Compact thread context (when supported by the current harness)                           |
 
 You can specify a harness by its ID or CLI name, e.g. `/new agy` (`antigravity`), `/new droid` (`factory`), or `/new qodercli` (`qoder`).
 
