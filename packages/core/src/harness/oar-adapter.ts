@@ -81,6 +81,7 @@ export interface HarnessTurnEnd {
 export interface HarnessSessionCallbacks {
   onTextDelta(text: string): void;
   onToolCallStarted?(toolName: string): void;
+  onUsage?(): void;
   onTurnEnded(outcome: HarnessTurnEnd): void;
   onExited(reason?: string): void;
 }
@@ -438,6 +439,9 @@ export function createOarHarnessAdapter(
             callbacks.onToolCallStarted?.(name);
             break;
           }
+          case "usage":
+            callbacks.onUsage?.();
+            break;
           case "turn_ended":
             callbacks.onTurnEnded(mapTurnOutcome(event.outcome));
             break;

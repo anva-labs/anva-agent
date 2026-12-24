@@ -14,7 +14,7 @@ import {
   setAgentEnvVar,
   ThreadManager,
 } from "@anva/core";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { createChannelRouter, type TelegramUpdate } from "./index.ts";
 
 interface RecordedApiCall {
@@ -1740,7 +1740,17 @@ describe("ChannelRouter + TelegramChannel", () => {
           noEnv: false,
           supportsImages: false,
           deliver: (text) => {
-            if (text === "only-silent") {
+            if (text === "yielded-silent") {
+              vi.useFakeTimers();
+              try {
+                callbacks.onTextDelta(" NO_REPLY ");
+                callbacks.onUsage?.();
+                vi.advanceTimersByTime(400);
+              } finally {
+                vi.useRealTimers();
+              }
+              callbacks.onTurnEnded({ kind: "completed" });
+            } else if (text === "only-silent") {
               setTimeout(() => {
                 callbacks.onTextDelta("\n NO_REPLY \n");
                 callbacks.onTurnEnded({ kind: "completed" });
@@ -1822,23 +1832,29 @@ describe("ChannelRouter + TelegramChannel", () => {
         )
         .map(richMarkdown);
 
-    // 1. Standalone NO_REPLY suppresses outbound message and assistant persistence
-    send(1, "only-silent", 101);
-    await waitFor(() =>
-      tg.calls.some(
-        (c) =>
-          c.method === "setMessageReaction" &&
-          c.body.message_id === 1 &&
-          Array.isArray(c.body.reaction) &&
-          c.body.reaction.length === 0,
-      ),
-    );
-    expect(messagesFor(101)).toEqual([]);
-    const route1 = store.getChannelRoute(conn.id, "42", "101")!;
-    expect(store.listMessages(route1.threadId).filter((m) => m.role === "assistant")).toEqual([]);
+    // A silent turn stays silent even if usage arrived well before completion.
+    for (const [id, text] of [
+      [1, "only-silent"],
+      [2, "yielded-silent"],
+    ] as const) {
+      const topic = id === 1 ? 101 : 104;
+      send(id, text, topic);
+      await waitFor(() =>
+        tg.calls.some(
+          (c) =>
+            c.method === "setMessageReaction" &&
+            c.body.message_id === id &&
+            Array.isArray(c.body.reaction) &&
+            c.body.reaction.length === 0,
+        ),
+      );
+      expect(messagesFor(topic)).toEqual([]);
+      const route = store.getChannelRoute(conn.id, "42", String(topic))!;
+      expect(store.listMessages(route.threadId).filter((m) => m.role === "assistant")).toEqual([]);
+    }
 
     // 2. Pre-tool NO_REPLY followed by real answer drops sentinel from both channel and DB
-    send(2, "silent-then-real", 102);
+    send(3, "silent-then-real", 102);
     await waitFor(() => messagesFor(102).includes("real answer"));
     expect(messagesFor(102)).toEqual(["real answer"]);
     const route2 = store.getChannelRoute(conn.id, "42", "102")!;
@@ -1850,12 +1866,12 @@ describe("ChannelRouter + TelegramChannel", () => {
     ).toEqual(["real answer"]);
 
     // 3. Real progress followed by trailing NO_REPLY keeps progress and excludes sentinel from DB
-    send(3, "progress-then-silent", 103);
+    send(4, "progress-then-silent", 103);
     await waitFor(() =>
       tg.calls.some(
         (c) =>
           c.method === "setMessageReaction" &&
-          c.body.message_id === 3 &&
+          c.body.message_id === 4 &&
           Array.isArray(c.body.reaction) &&
           c.body.reaction.length === 0,
       ),
@@ -1997,5 +2013,191 @@ describe("ChannelRouter + TelegramChannel", () => {
           richMarkdown(c)?.includes("does not support configurable reasoning effort"),
       ),
     );
+  });
+
+  it("flushes and persists yielded replies during background tasks and preserves steered replies on completion or abort", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-bg-yield-test-"));
+    const paths = resolveAnvaPaths(home);
+    const store = new AnvaStore(paths.db);
+    let activeCallbacks: HarnessSessionCallbacks | null = null;
+    let running = false;
+
+    const bgHarness: HarnessAdapter = {
+      ...createFakeHarness().harness,
+      open: (_options, callbacks) => {
+        activeCallbacks = callbacks;
+        const handle: HarnessSessionHandle = {
+          id: "bg-sess-1",
+          noEnv: false,
+          supportsImages: false,
+          deliver: (text) => {
+            if (running) {
+              setTimeout(() => {
+                callbacks.onTextDelta(`steered-reply:${text}`);
+                callbacks.onUsage?.();
+              }, 10);
+              return Promise.resolve("steered");
+            }
+            running = true;
+            setTimeout(() => {
+              callbacks.onToolCallStarted?.("run_command");
+              callbacks.onTextDelta("initial-bg-started");
+              callbacks.onUsage?.();
+            }, 10);
+            return Promise.resolve("prompted");
+          },
+          abort: () => {
+            running = false;
+            callbacks.onTurnEnded({ kind: "aborted" });
+            return Promise.resolve();
+          },
+          dispose: () => Promise.resolve(),
+          contextUsage: () => null,
+          activeModel: () => "mock-1",
+          isRunning: () => running,
+        };
+        return Promise.resolve(handle);
+      },
+    };
+
+    const threads = new ThreadManager({
+      store,
+      harness: bgHarness,
+      paths,
+      getApiConfig: () => ({ url: "http://127.0.0.1:1", token: "tok" }),
+    });
+    const tg = createMockTelegramFetch();
+    const router = createChannelRouter(
+      { store, harness: bgHarness, threads, paths },
+      { fetchImpl: tg.fetchImpl, toolFlushThrottleMs: 0 },
+    );
+    cleanups.push(async () => {
+      await router.stop();
+      await threads.shutdown();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    store.createAgent({ slug: "coder", name: "Coder", defaultHarness: "mock" });
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_BOT_TOKEN", "good-token");
+    setAgentEnvVar(paths.agentEnv("coder"), "TELEGRAM_ALLOWED_USER_IDS", "42");
+    const conn = await router.connect({ platform: "telegram", agentSlug: "coder" });
+
+    const send = (id: number, text: string, threadId?: number) =>
+      tg.pushUpdate({
+        update_id: id,
+        message: {
+          message_id: id,
+          ...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+          chat: { id: 42, type: "private" },
+          from: { id: 42, is_bot: false, first_name: "Alice" },
+          date: 3000 + id,
+          text,
+        },
+      });
+    const messagesFor = (threadId?: number) =>
+      tg.calls
+        .filter(
+          (call) =>
+            call.method === "sendRichMessage" &&
+            (threadId === undefined
+              ? call.body.message_thread_id === undefined
+              : call.body.message_thread_id === threadId),
+        )
+        .map(richMarkdown);
+
+    // Case 1: background task stays open -> initial reply and steered reply both flush before completion
+    send(1, "start download");
+    await waitFor(() => messagesFor().includes("initial-bg-started"));
+    expect(running).toBe(true);
+
+    const route1 = store.getChannelRoute(conn.id, "42", "")!;
+    const history = () => store.listMessages(route1.threadId).map((m) => m.content);
+    expect(history()).toEqual(["start download", "initial-bg-started"]);
+
+    vi.useFakeTimers();
+    try {
+      activeCallbacks!.onTextDelta("progress");
+      activeCallbacks!.onUsage?.();
+      vi.advanceTimersByTime(300);
+      activeCallbacks!.onUsage?.();
+      vi.advanceTimersByTime(399);
+      expect(history()).toHaveLength(2);
+      vi.advanceTimersByTime(1);
+      expect(history()).toEqual(["start download", "initial-bg-started", "progress"]);
+      activeCallbacks!.onTextDelta(" NO_REPLY ");
+      activeCallbacks!.onUsage?.();
+      vi.advanceTimersByTime(400);
+      expect(history()).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
+    await waitFor(() => messagesFor().includes("progress"));
+    send(2, "how fast?");
+    await waitFor(() => messagesFor().includes("steered-reply:how fast?"));
+    expect(running).toBe(true);
+
+    // Background task completes and emits final summary without duplicating earlier replies
+    running = false;
+    activeCallbacks!.onTextDelta("download finished");
+    activeCallbacks!.onTurnEnded({ kind: "completed" });
+    await waitFor(() => messagesFor().includes("download finished"));
+
+    expect(messagesFor()).toEqual([
+      "initial-bg-started",
+      "progress",
+      "⏩ Steered into the current turn.",
+      "steered-reply:how fast?",
+      "download finished",
+    ]);
+
+    const dbMessages = store.listMessages(route1.threadId).map((m) => [m.role, m.content]);
+    expect(dbMessages).toEqual([
+      ["user", "start download"],
+      ["assistant", "initial-bg-started"],
+      ["assistant", "progress"],
+      ["user", "how fast?"],
+      ["assistant", "steered-reply:how fast?"],
+      ["assistant", "download finished"],
+    ]);
+
+    // Case 2: /stop aborting an active background turn after steered replies does not lose them or spam duplicate errors
+    send(3, "start another", 77);
+    await waitFor(() => messagesFor(77).includes("initial-bg-started"));
+    activeCallbacks!.onTextDelta("before steering");
+    activeCallbacks!.onUsage?.();
+    send(4, "status?", 77);
+    await waitFor(() => messagesFor(77).includes("steered-reply:status?"));
+    const topic = store.getChannelRoute(conn.id, "42", "77")!;
+    expect(store.listMessages(topic.threadId).map((m) => m.content)).toEqual([
+      "start another",
+      "initial-bg-started",
+      "before steering",
+      "status?",
+      "steered-reply:status?",
+    ]);
+    activeCallbacks!.onTextDelta("before abort");
+    send(5, "/stop", 77);
+    await waitFor(() => messagesFor(77).some((m) => m?.includes("Stopped thread")));
+    await waitFor(() => messagesFor(77).some((m) => m?.includes("turn_aborted")));
+
+    const topicMsgs = messagesFor(77);
+    expect(topicMsgs.filter((m) => m?.includes("turn_aborted"))).toHaveLength(1);
+    expect(topicMsgs).toContain("before abort");
+    expect(topicMsgs).toContain("initial-bg-started");
+    expect(topicMsgs).toContain("steered-reply:status?");
+
+    send(6, "start again", 78);
+    await waitFor(() => messagesFor(78).includes("initial-bg-started"));
+    activeCallbacks!.onTextDelta("unfinished answer");
+    activeCallbacks!.onUsage?.();
+    activeCallbacks!.onExited("unexpected exit");
+    const route = store.getChannelRoute(conn.id, "42", "78")!;
+    expect(store.listMessages(route.threadId).map((m) => m.content)).toEqual([
+      "start again",
+      "initial-bg-started",
+      "unfinished answer",
+    ]);
+    await waitFor(() => messagesFor(78).includes("unfinished answer"));
   });
 });

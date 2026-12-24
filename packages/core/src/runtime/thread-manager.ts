@@ -22,6 +22,7 @@ import {
   formatChildNotificationsPrompt,
   formatRecentBackgroundDeliveries,
   isSilentReply,
+  NO_REPLY_SENTINEL,
   wrapInlineSystemContext,
 } from "../prompts.ts";
 import type { AnvaStore, ThreadRecord, ThreadSource, ThreadStatus } from "../store/db.ts";
@@ -52,6 +53,8 @@ interface ActiveThread {
   turnStartedAt: number | null;
   turnText: string;
   textSegmentStart: number;
+  yieldedSilent: boolean;
+  stepYieldTimer: ReturnType<typeof setTimeout> | null;
   currentTool: string | null;
   recentTools: string[];
   notifyParentForTurn: { readonly parentThreadId: string; readonly turnSeq: number } | null;
@@ -133,6 +136,7 @@ export type CompactThreadResult = HarnessCompactResult & {
 
 const DEFAULT_IDLE_TTL_MS = 15 * 60_000;
 const EVICT_INTERVAL_MS = 60_000;
+const DEFAULT_STEP_YIELD_FLUSH_MS = 400;
 const RECENT_TOOLS_CAP = 20;
 const PREVIEW_CHAR_CAP = 2000;
 const LIVE_TAIL_CHARS = 400;
@@ -306,6 +310,9 @@ export class ThreadManager {
     }
 
     const session = await this.ensureSession(thread);
+    if (session.stepYieldTimer) {
+      this.flushYieldedReply(session);
+    }
     this.store.insertMessage({
       agentSlug: thread.agentSlug,
       threadId: thread.id,
@@ -707,6 +714,7 @@ export class ThreadManager {
     this.active.clear();
     await Promise.all(
       sessions.map(async (session) => {
+        this.clearStepYieldTimer(session);
         if (session.turnInFlight) {
           this.store.markThreadTurnEnded(session.threadId, {
             status: "interrupted",
@@ -782,12 +790,14 @@ export class ThreadManager {
       {
         onTextDelta: (text) => {
           if (!stateRef) return;
+          this.clearStepYieldTimer(stateRef);
           stateRef.turnText += text;
           stateRef.currentTool = null;
           stateRef.lastActivityAt = Date.now();
         },
         onToolCallStarted: (toolName) => {
           if (!stateRef) return;
+          this.clearStepYieldTimer(stateRef);
           stateRef.lastActivityAt = Date.now();
           stateRef.currentTool = toolName;
           stateRef.recentTools.push(toolName);
@@ -798,6 +808,10 @@ export class ThreadManager {
           for (const waiter of stateRef.currentWaiters) {
             waiter.onToolCall?.(toolName);
           }
+        },
+        onUsage: () => {
+          if (!stateRef) return;
+          this.handleUsageSignal(stateRef);
         },
         onTurnEnded: (outcome) => {
           if (!stateRef) return;
@@ -826,6 +840,8 @@ export class ThreadManager {
       turnStartedAt: null,
       turnText: "",
       textSegmentStart: 0,
+      yieldedSilent: false,
+      stepYieldTimer: null,
       currentTool: null,
       recentTools: [],
       notifyParentForTurn: null,
@@ -840,6 +856,55 @@ export class ThreadManager {
     }
     this.active.set(thread.id, state);
     return state;
+  }
+
+  private clearStepYieldTimer(session: ActiveThread): void {
+    if (session.stepYieldTimer) {
+      clearTimeout(session.stepYieldTimer);
+      session.stepYieldTimer = null;
+    }
+  }
+
+  private handleUsageSignal(session: ActiveThread): void {
+    // A background task can keep ACP open after a model step. Only split
+    // replies when a live consumer can receive them before turn_ended.
+    if (
+      !session.turnInFlight ||
+      !session.turnText.trim() ||
+      !session.currentWaiters.some((waiter) => waiter.onTextSegment)
+    ) {
+      return;
+    }
+    session.lastActivityAt = Date.now();
+    this.clearStepYieldTimer(session);
+    session.stepYieldTimer = setTimeout(() => {
+      this.flushYieldedReply(session);
+    }, DEFAULT_STEP_YIELD_FLUSH_MS);
+    session.stepYieldTimer.unref();
+  }
+
+  private flushYieldedReply(session: ActiveThread): void {
+    this.clearStepYieldTimer(session);
+    this.flushTextSegment(session);
+    const persisted = session.turnText;
+    session.turnText = "";
+    session.textSegmentStart = 0;
+    // Preserve silence on completion even if the sentinel was already consumed.
+    session.yieldedSilent = !persisted.trim();
+    if (session.yieldedSilent) return;
+    this.persistAssistant(session, persisted);
+    session.lastActivityAt = Date.now();
+    this.store.touchThread(session.threadId, session.lastActivityAt);
+  }
+
+  private persistAssistant(session: ActiveThread, content: string): string {
+    if (!content) return "";
+    return this.store.insertMessage({
+      agentSlug: session.agentSlug,
+      threadId: session.threadId,
+      role: "assistant",
+      content,
+    }).id;
   }
 
   private flushTextSegment(session: ActiveThread): void {
@@ -867,6 +932,7 @@ export class ThreadManager {
     const startedAt = Date.now();
     const started = this.store.markThreadTurnStarted(session.threadId, startedAt);
     session.turnInFlight = true;
+    session.yieldedSilent = false;
     session.currentTurnSeq = started.turnSeq;
     session.turnStartedAt = startedAt;
     session.currentTool = null;
@@ -985,11 +1051,15 @@ export class ThreadManager {
   }
 
   private handleTurnEnded(session: ActiveThread, outcome: HarnessTurnEnd): void {
+    this.clearStepYieldTimer(session);
     const turnText = session.turnText;
     const reply = turnText.slice(session.textSegmentStart);
     const persistedText = isSilentReply(reply)
       ? turnText.slice(0, session.textSegmentStart).trimEnd()
       : turnText;
+    if (outcome.kind !== "completed" && reply.trim().length > 0) {
+      this.flushTextSegment(session);
+    }
     session.turnText = "";
     session.textSegmentStart = 0;
     const now = Date.now();
@@ -997,16 +1067,8 @@ export class ThreadManager {
 
     const waiters = session.currentWaiters.splice(0, session.currentWaiters.length);
 
-    let messageId = "";
-    if (persistedText.length > 0) {
-      const saved = this.store.insertMessage({
-        agentSlug: session.agentSlug,
-        threadId: session.threadId,
-        role: "assistant",
-        content: persistedText,
-      });
-      messageId = saved.id;
-    }
+    const messageId = this.persistAssistant(session, persistedText);
+    const finalReply = session.yieldedSilent && !reply.trim() ? NO_REPLY_SENTINEL : reply;
 
     const finalStatus: Exclude<ThreadStatus, "idle" | "running"> =
       outcome.kind === "completed"
@@ -1051,7 +1113,7 @@ export class ThreadManager {
           async: false,
           threadId: session.threadId,
           messageId,
-          reply,
+          reply: finalReply,
           ...(w.steered ? { steered: true } : {}),
         });
       }
@@ -1091,10 +1153,15 @@ export class ThreadManager {
   }
 
   private handleExited(session: ActiveThread, reason?: string): void {
+    this.clearStepYieldTimer(session);
     if (this.active.get(session.threadId) === session) {
       this.active.delete(session.threadId);
     }
     const wasInFlight = session.turnInFlight;
+    if (wasInFlight && session.turnText.trim().length > 0) {
+      this.flushTextSegment(session);
+      this.persistAssistant(session, session.turnText);
+    }
     const finishedTurnSeq = session.currentTurnSeq;
     const notifySpec = session.notifyParentForTurn;
     const now = Date.now();
