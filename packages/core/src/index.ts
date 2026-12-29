@@ -1,4 +1,13 @@
 export { AnvaError } from "./errors.ts";
+export {
+  createStderrLogger,
+  formatErrorLogLine,
+  redactSecrets,
+  type AnvaLogger,
+  type LogFieldValue,
+  type LogFields,
+  type StderrLoggerOptions,
+} from "./logger.ts";
 export { createId, type IdPrefix } from "./ids.ts";
 export { resolveAnvaPaths, type AnvaPaths } from "./paths.ts";
 export { ANVA_VERSION } from "./version.ts";

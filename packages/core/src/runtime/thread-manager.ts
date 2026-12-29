@@ -15,6 +15,7 @@ import type {
 } from "../harness/oar-adapter.ts";
 import { readMemory, readPersona } from "../home/agent-home.ts";
 import { loadAgentEnv } from "../home/env.ts";
+import type { AnvaLogger } from "../logger.ts";
 import type { AnvaPaths } from "../paths.ts";
 import {
   type BackgroundDeliveryNote,
@@ -181,6 +182,7 @@ export class ThreadManager {
   private readonly store: AnvaStore;
   private readonly harness: HarnessAdapter;
   private readonly paths: AnvaPaths;
+  private readonly logger?: AnvaLogger;
   private readonly idleTtlMs: number;
   private readonly getApiConfig: () => { readonly url: string; readonly token: string };
   private readonly onBackgroundReply?: (input: {
@@ -199,6 +201,7 @@ export class ThreadManager {
     readonly store: AnvaStore;
     readonly harness: HarnessAdapter;
     readonly paths: AnvaPaths;
+    readonly logger?: AnvaLogger;
     readonly idleTtlMs?: number;
     readonly getApiConfig: () => { readonly url: string; readonly token: string };
     readonly onBackgroundReply?: (input: {
@@ -210,12 +213,15 @@ export class ThreadManager {
     this.store = options.store;
     this.harness = options.harness;
     this.paths = options.paths;
+    this.logger = options.logger;
     this.idleTtlMs = options.idleTtlMs ?? DEFAULT_IDLE_TTL_MS;
     this.getApiConfig = options.getApiConfig;
     this.onBackgroundReply = options.onBackgroundReply;
 
     this.evictTimer = setInterval(() => {
-      void this.evictIdleSessions();
+      void this.evictIdleSessions().catch((error) => {
+        this.logger?.error("thread.evict_failed", error);
+      });
     }, EVICT_INTERVAL_MS);
     this.evictTimer.unref();
   }
@@ -1056,9 +1062,13 @@ export class ThreadManager {
         return;
       }
       this.store.setThreadPromptSnapshotHash(session.threadId, null);
-    } catch {
+    } catch (error) {
       // Never block turn settlement if disk/DB refresh fails; keep flag so a later turn can retry.
       session.refreshPromptAfterTurn = true;
+      this.logger?.error("thread.prompt_refresh_failed", error, {
+        threadId: session.threadId,
+        agentSlug: session.agentSlug,
+      });
       return;
     }
     void this.closeSession(session);
@@ -1450,7 +1460,11 @@ export class ThreadManager {
 
   private scheduleParentWakeup(parentThreadId: string): void {
     queueMicrotask(() => {
-      void this.flushParentNotices(parentThreadId);
+      void this.flushParentNotices(parentThreadId).catch((error) => {
+        this.logger?.error("thread.parent_notice_failed", error, {
+          threadId: parentThreadId,
+        });
+      });
     });
   }
 
@@ -1492,12 +1506,23 @@ export class ThreadManager {
           threadId: parentThreadId,
           agentSlug: parentThread.agentSlug,
           reply: res.reply,
-        }).catch(() => {});
+        }).catch((error) => {
+          this.logger?.error("thread.background_reply_failed", error, {
+            threadId: parentThreadId,
+            agentSlug: parentThread.agentSlug,
+          });
+        });
       }
     } catch (error) {
       if (error instanceof AnvaError && error.code === "thread_busy") {
         const queued = this.pendingParentNotices.get(parentThreadId);
         this.pendingParentNotices.set(parentThreadId, queued ? [...notices, ...queued] : notices);
+      } else {
+        this.logger?.error("thread.parent_notice_failed", error, {
+          threadId: parentThreadId,
+          agentSlug: parentThread.agentSlug,
+          noticeCount: notices.length,
+        });
       }
       // Child completion wakeup errors do not crash the daemon; state remains queryable via thread status.
     } finally {
