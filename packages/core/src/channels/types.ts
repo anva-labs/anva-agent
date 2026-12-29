@@ -1,4 +1,5 @@
 import type { HarnessAdapter } from "../harness/oar-adapter.ts";
+import type { AnvaLogger } from "../logger.ts";
 import type { AnvaPaths } from "../paths.ts";
 import type { ThreadManager } from "../runtime/thread-manager.ts";
 import type { AnvaStore, ChannelConnectionRecord } from "../store/db.ts";
@@ -35,6 +36,7 @@ export interface ChannelBridgeContext {
   readonly harness: HarnessAdapter;
   readonly threads: ThreadManager;
   readonly paths: AnvaPaths;
+  readonly logger?: AnvaLogger;
 }
 
 export interface ChannelBridge {

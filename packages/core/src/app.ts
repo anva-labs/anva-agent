@@ -6,6 +6,7 @@ import { serve, type ServerType } from "@hono/node-server";
 import { createApiApp } from "./api/server.ts";
 import type { ChannelBridge, ChannelBridgeFactory } from "./channels/types.ts";
 import { createOarHarnessAdapter, type HarnessAdapter } from "./harness/oar-adapter.ts";
+import type { AnvaLogger } from "./logger.ts";
 import { type AnvaPaths, resolveAnvaPaths } from "./paths.ts";
 import { isSilentReply } from "./prompts.ts";
 import { AutomationEngine } from "./runtime/automation-engine.ts";
@@ -79,6 +80,7 @@ export interface CreateAnvaAppOptions {
   readonly harness?: HarnessAdapter;
   readonly channels?: ChannelBridgeFactory;
   readonly token?: string;
+  readonly logger?: AnvaLogger;
 }
 
 export interface AnvaApp {
@@ -131,6 +133,7 @@ export function createAnvaApp(options: CreateAnvaAppOptions = {}): AnvaApp {
   const store = new AnvaStore(paths.db);
   const harness = options.harness ?? createOarHarnessAdapter();
   const history = new HistoryIndex(store);
+  const logger = options.logger;
 
   let currentUrl = `http://${host}:${requestedPort}`;
   let channels: ChannelBridge | null = null;
@@ -139,6 +142,7 @@ export function createAnvaApp(options: CreateAnvaAppOptions = {}): AnvaApp {
     store,
     harness,
     paths,
+    logger,
     idleTtlMs:
       options.idleTtlMs ??
       (process.env.ANVA_IDLE_TTL_MS ? Number(process.env.ANVA_IDLE_TTL_MS) : undefined),
@@ -151,17 +155,24 @@ export function createAnvaApp(options: CreateAnvaAppOptions = {}): AnvaApp {
       if (!channels || !store.getChannelRouteByThread(threadId)) {
         return;
       }
-      await channels.send({
-        agentSlug,
-        target: threadId,
-        text: trimmed,
-        sourceThreadId: threadId,
-      });
+      try {
+        await channels.send({
+          agentSlug,
+          target: threadId,
+          text: trimmed,
+          sourceThreadId: threadId,
+        });
+      } catch (error) {
+        logger?.error("app.background_reply_failed", error, {
+          threadId,
+          agentSlug,
+        });
+      }
     },
   });
 
   const rawChannels = options.channels
-    ? options.channels({ store, harness, threads, paths })
+    ? options.channels({ store, harness, threads, paths, logger })
     : null;
   channels = rawChannels
     ? {
@@ -195,6 +206,7 @@ export function createAnvaApp(options: CreateAnvaAppOptions = {}): AnvaApp {
     store,
     threads,
     paths,
+    logger,
     pollIntervalMs: options.automationPollMs,
     getApiConfig: () => ({ url: currentUrl, token }),
     getChannels: () => channels,
@@ -209,6 +221,7 @@ export function createAnvaApp(options: CreateAnvaAppOptions = {}): AnvaApp {
     channels,
     automations,
     token,
+    logger,
   });
 
   let server: ServerType | undefined;
@@ -269,7 +282,12 @@ export function createAnvaApp(options: CreateAnvaAppOptions = {}): AnvaApp {
               target: notice.threadId,
               text: `✅ Anva daemon restarted (pid=${process.pid}, v${ANVA_VERSION}).`,
             })
-            .catch(() => {});
+            .catch((error) => {
+              logger?.error("app.restart_notice_failed", error, {
+                threadId: notice.threadId,
+                agentSlug: thread.agentSlug,
+              });
+            });
         }
       }
       automations.start();

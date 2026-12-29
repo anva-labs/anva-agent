@@ -2,6 +2,7 @@ import { Cron } from "croner";
 import type { ChannelBridge } from "../channels/types.ts";
 import { AnvaError } from "../errors.ts";
 import { loadAgentEnv } from "../home/env.ts";
+import type { AnvaLogger } from "../logger.ts";
 import type { AnvaPaths } from "../paths.ts";
 import {
   appendAutomationDeliveryNote,
@@ -87,6 +88,7 @@ export interface AutomationEngineOptions {
   readonly store: AnvaStore;
   readonly threads: ThreadManager;
   readonly paths: AnvaPaths;
+  readonly logger?: AnvaLogger;
   readonly pollIntervalMs?: number;
   readonly getApiConfig: () => { readonly url: string; readonly token: string };
   readonly getChannels: () => ChannelBridge | null;
@@ -96,6 +98,7 @@ export class AutomationEngine {
   private readonly store: AnvaStore;
   private readonly threads: ThreadManager;
   private readonly paths: AnvaPaths;
+  private readonly logger?: AnvaLogger;
   private readonly pollIntervalMs: number;
   private readonly getApiConfig: () => { readonly url: string; readonly token: string };
   private readonly getChannels: () => ChannelBridge | null;
@@ -111,6 +114,7 @@ export class AutomationEngine {
     this.store = options.store;
     this.threads = options.threads;
     this.paths = options.paths;
+    this.logger = options.logger;
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.getApiConfig = options.getApiConfig;
     this.getChannels = options.getChannels;
@@ -366,53 +370,70 @@ export class AutomationEngine {
         if (!this.running) {
           break;
         }
-        const nextRunAt =
-          item.triggerType === "cron"
-            ? computeNextRunAt({
-                triggerType: "cron",
-                cronExpr: item.cronExpr,
-                timezone: item.timezone,
-                fromMs: now,
-              })
-            : null;
-        const nextEnabled = item.triggerType !== "once";
-        this.store.advanceAutomationSchedule(item.id, {
-          enabled: nextEnabled,
-          nextRunAt,
-          updatedAt: now,
-        });
+        try {
+          const nextRunAt =
+            item.triggerType === "cron"
+              ? computeNextRunAt({
+                  triggerType: "cron",
+                  cronExpr: item.cronExpr,
+                  timezone: item.timezone,
+                  fromMs: now,
+                })
+              : null;
+          const nextEnabled = item.triggerType !== "once";
+          this.store.advanceAutomationSchedule(item.id, {
+            enabled: nextEnabled,
+            nextRunAt,
+            updatedAt: now,
+          });
 
-        if (this.runningAutomationIds.has(item.id)) {
-          this.store.createAutomationRun({
+          if (this.runningAutomationIds.has(item.id)) {
+            this.store.createAutomationRun({
+              automationId: item.id,
+              agentSlug: item.agentSlug,
+              status: "skipped",
+              error: "Skipped because previous run is still active.",
+              startedAt: now,
+              endedAt: now,
+            });
+            continue;
+          }
+
+          this.runningAutomationIds.add(item.id);
+          const updatedAutomation: AutomationRecord = {
+            ...item,
+            enabled: nextEnabled,
+            nextRunAt,
+            updatedAt: now,
+          };
+          const run = this.store.createAutomationRun({
             automationId: item.id,
             agentSlug: item.agentSlug,
-            status: "skipped",
-            error: "Skipped because previous run is still active.",
+            status: item.scriptCommand ? "running_script" : "running_agent",
             startedAt: now,
-            endedAt: now,
           });
-          continue;
+          const execPromise = this.executeRun(updatedAutomation, run)
+            .catch((error) => {
+              this.logger?.error("automation.run_failed", error, {
+                automationId: item.id,
+                runId: run.id,
+                agentSlug: item.agentSlug,
+              });
+            })
+            .finally(() => {
+              this.runningAutomationIds.delete(item.id);
+              this.inFlightRuns.delete(execPromise);
+            });
+          this.inFlightRuns.add(execPromise);
+        } catch (error) {
+          this.logger?.error("automation.schedule_failed", error, {
+            automationId: item.id,
+            agentSlug: item.agentSlug,
+          });
         }
-
-        this.runningAutomationIds.add(item.id);
-        const updatedAutomation: AutomationRecord = {
-          ...item,
-          enabled: nextEnabled,
-          nextRunAt,
-          updatedAt: now,
-        };
-        const run = this.store.createAutomationRun({
-          automationId: item.id,
-          agentSlug: item.agentSlug,
-          status: item.scriptCommand ? "running_script" : "running_agent",
-          startedAt: now,
-        });
-        const execPromise = this.executeRun(updatedAutomation, run).finally(() => {
-          this.runningAutomationIds.delete(item.id);
-          this.inFlightRuns.delete(execPromise);
-        });
-        this.inFlightRuns.add(execPromise);
       }
+    } catch (error) {
+      this.logger?.error("automation.tick_failed", error);
     } finally {
       this.ticking = false;
     }
@@ -440,6 +461,7 @@ export class AutomationEngine {
     const preflightOnly = options?.preflightOnly === true;
     let preflightContext: unknown;
     let hasPreflightContext = false;
+    let stage: "run" | "delivery" = "run";
 
     try {
       if (automation.scriptCommand) {
@@ -474,6 +496,13 @@ export class AutomationEngine {
         }
 
         if (execRes.timedOut) {
+          this.logger?.error("automation.script_timed_out", undefined, {
+            automationId: automation.id,
+            runId: run.id,
+            agentSlug: automation.agentSlug,
+            timeoutMs: automation.scriptTimeoutMs,
+            ...(execRes.exitCode !== null ? { exitCode: execRes.exitCode } : {}),
+          });
           this.recordRunUpdate(run.id, {
             status: "timed_out",
             scriptExitCode: execRes.exitCode,
@@ -486,6 +515,12 @@ export class AutomationEngine {
         }
 
         if (execRes.exitCode !== 0) {
+          this.logger?.error("automation.script_failed", undefined, {
+            automationId: automation.id,
+            runId: run.id,
+            agentSlug: automation.agentSlug,
+            exitCode: execRes.exitCode,
+          });
           this.recordRunUpdate(run.id, {
             status: "failed",
             scriptExitCode: execRes.exitCode,
@@ -508,6 +543,7 @@ export class AutomationEngine {
           });
           if (!preflightOnly) {
             this.store.markAutomationCursor(automation.id, endMs);
+            stage = "delivery";
             await this.deliverOutput(automation, run.id, null, execRes.stdout);
           }
           return;
@@ -518,6 +554,11 @@ export class AutomationEngine {
           outcome = parsePreflightJson(execRes.stdout);
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
+          this.logger?.error("automation.preflight_invalid", error, {
+            automationId: automation.id,
+            runId: run.id,
+            agentSlug: automation.agentSlug,
+          });
           this.recordRunUpdate(run.id, {
             status: "failed",
             scriptExitCode: execRes.exitCode,
@@ -597,10 +638,23 @@ export class AutomationEngine {
       this.store.markAutomationCursor(automation.id, endMs);
 
       if (!askRes.async) {
+        stage = "delivery";
         await this.deliverOutput(automation, run.id, askRes.threadId, askRes.reply);
       }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
+      this.logger?.error(
+        stage === "delivery" ? "automation.delivery_failed" : "automation.run_failed",
+        error,
+        {
+          automationId: automation.id,
+          runId: run.id,
+          agentSlug: automation.agentSlug,
+          ...(stage === "delivery" && automation.deliverTarget
+            ? { deliverTarget: automation.deliverTarget }
+            : {}),
+        },
+      );
       this.recordRunUpdate(run.id, {
         status: "failed",
         error: detail,

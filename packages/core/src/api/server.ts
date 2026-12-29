@@ -6,6 +6,7 @@ import { AnvaError } from "../errors.ts";
 import type { ChannelBridge } from "../channels/types.ts";
 import type { HarnessAdapter } from "../harness/oar-adapter.ts";
 import { ensureAgentHome, validateSlug } from "../home/agent-home.ts";
+import type { AnvaLogger } from "../logger.ts";
 import type { AnvaPaths } from "../paths.ts";
 import type { AutomationEngine } from "../runtime/automation-engine.ts";
 import type { HistoryIndex } from "../runtime/history-index.ts";
@@ -22,6 +23,7 @@ export interface ApiDeps {
   readonly channels?: ChannelBridge | null;
   readonly automations: AutomationEngine;
   readonly token: string;
+  readonly logger?: AnvaLogger;
 }
 
 const createAgentSchema = z.object({
@@ -164,8 +166,19 @@ export function createApiApp(deps: ApiDeps): Hono {
 
   app.onError((error, c) => {
     if (error instanceof AnvaError) {
+      if (error.status >= 500) {
+        deps.logger?.error("http.error", error, {
+          method: c.req.method,
+          path: c.req.path,
+        });
+      }
       return c.json({ error: error.code, next: error.next }, error.status as ContentfulStatusCode);
     }
+    deps.logger?.error("http.internal_error", error, {
+      method: c.req.method,
+      path: c.req.path,
+      status: 500,
+    });
     const detail = error instanceof Error ? error.message : String(error);
     return c.json({ error: "internal", next: detail || "Unexpected Anva daemon error." }, 500);
   });
@@ -409,7 +422,9 @@ export function createApiApp(deps: ApiDeps): Hono {
     const id = c.req.param("id");
     const body = parseBody(renameThreadSchema, await readJsonBody(c));
     const thread = deps.store.updateThreadTitle(id, body.title);
-    await deps.channels?.renameThreadTopic?.(id, body.title).catch(() => {});
+    await deps.channels?.renameThreadTopic?.(id, body.title).catch((error) => {
+      deps.logger?.error("channel.topic_rename_failed", error, { threadId: id });
+    });
     return c.json({ thread });
   });
 

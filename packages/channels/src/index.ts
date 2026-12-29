@@ -22,6 +22,7 @@ export {
 } from "./telegram/api.ts";
 export {
   TelegramChannel,
+  type ChannelErrorContext,
   type InboundAuthDecision,
   type TelegramChannelOptions,
 } from "./telegram/channel.ts";

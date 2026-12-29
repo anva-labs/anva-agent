@@ -6,16 +6,19 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   AnvaStore,
   type AnvaApp,
+  type AnvaLogger,
   type AutomationRecord,
   type AutomationRunRecord,
   type ChannelBridge,
   type ChannelSendInput,
   createAnvaApp,
+  createLogger,
   type HarnessAdapter,
   type HarnessOpenOptions,
   type HarnessSessionCallbacks,
   type HarnessSessionHandle,
   resolveAnvaPaths,
+  setAgentEnvVar,
 } from "../index.ts";
 
 function createTestApp(options: {
@@ -23,9 +26,10 @@ function createTestApp(options: {
   readonly pollMs?: number;
   readonly sent?: ChannelSendInput[];
   readonly llmCalls?: Array<{ readonly prompt: string }>;
-  readonly replyMode?: "normal" | "no_reply" | "slow";
+  readonly replyMode?: "normal" | "no_reply" | "slow" | "fail_ask";
   readonly beforeReply?: () => Promise<void>;
   readonly onSend?: (input: ChannelSendInput) => Promise<void>;
+  readonly logger?: AnvaLogger;
 }): { readonly app: AnvaApp; readonly home: string } {
   const home = options.home ?? mkdtempSync(join(tmpdir(), "anva-auto-test-"));
   let seq = 0;
@@ -50,6 +54,9 @@ function createTestApp(options: {
         supportsImages: false,
         deliver: (text: string) => {
           options.llmCalls?.push({ prompt: text });
+          if (options.replyMode === "fail_ask") {
+            return Promise.reject(new Error("agent turn boom"));
+          }
           if (options.replyMode === "slow") {
             setTimeout(() => {
               callbacks.onTextDelta("slow-done");
@@ -94,6 +101,7 @@ function createTestApp(options: {
     port: 0,
     automationPollMs: options.pollMs ?? 60_000,
     harness,
+    logger: options.logger,
     channels: ({ store }): ChannelBridge => ({
       start: () => Promise.resolve(),
       stop: () => Promise.resolve(),
@@ -693,5 +701,156 @@ describe("Phase 3 Script-first Automation", () => {
       body: JSON.stringify({ preflightOnly: true }),
     });
     expect(badRes.status).toBe(400);
+  });
+
+  it("logs script failures, timeouts, invalid preflight, delivery failures, run failures, and tick errors without leaking secrets", async () => {
+    const lines: string[] = [];
+    const logger = createLogger({ write: (line) => lines.push(line) });
+    const parsedLogs = () => lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    let failDelivery = false;
+    const { app, home } = createTestApp({
+      logger,
+      onSend: () => {
+        if (failDelivery) {
+          return Promise.reject(
+            new Error("deliver failed https://api.telegram.org/bot555:TOPSECRET/sendRichMessage"),
+          );
+        }
+        return Promise.resolve();
+      },
+    });
+    await app.start();
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    await api(app, "POST", "/v1/agents", { slug: "ops", name: "Ops", harness: "mock" });
+    setAgentEnvVar(app.paths.agentEnv("ops"), "MY_SECRET_KEY", "super-secret-env-value");
+
+    // 1. Non-zero script exit logs automation.script_failed without dumping env/stderr secrets
+    const scriptFail = await api<{ readonly automation: AutomationRecord }>(
+      app,
+      "POST",
+      "/v1/automations",
+      {
+        agent: "ops",
+        name: "Exit Fail",
+        triggerType: "cron",
+        cronExpr: "0 9 * * *",
+        scriptCommand: `node -e 'console.error(process.env.MY_SECRET_KEY); process.exit(5)'`,
+      },
+    );
+    await api(app, "POST", `/v1/automations/${scriptFail.automation.id}/test`);
+    const exitLog = parsedLogs().find((l) => l.event === "automation.script_failed");
+    expect(exitLog).toMatchObject({
+      automationId: scriptFail.automation.id,
+      agentSlug: "ops",
+      exitCode: 5,
+    });
+    expect(lines.join("\n")).not.toContain("super-secret-env-value");
+
+    // 2. Script timeout logs automation.script_timed_out
+    const scriptTimeout = await api<{ readonly automation: AutomationRecord }>(
+      app,
+      "POST",
+      "/v1/automations",
+      {
+        agent: "ops",
+        name: "Timeout Fail",
+        triggerType: "cron",
+        cronExpr: "0 9 * * *",
+        scriptCommand: `node -e 'setTimeout(() => {}, 5000)'`,
+        scriptTimeoutMs: 120,
+      },
+    );
+    await api(app, "POST", `/v1/automations/${scriptTimeout.automation.id}/test`);
+    expect(parsedLogs().some((l) => l.event === "automation.script_timed_out")).toBe(true);
+
+    // 3. Invalid preflight JSON logs automation.preflight_invalid
+    const badPreflight = await api<{ readonly automation: AutomationRecord }>(
+      app,
+      "POST",
+      "/v1/automations",
+      {
+        agent: "ops",
+        name: "Bad Preflight",
+        triggerType: "cron",
+        cronExpr: "0 9 * * *",
+        scriptCommand: `echo "not-json"`,
+        prompt: "Check",
+      },
+    );
+    await api(app, "POST", `/v1/automations/${badPreflight.automation.id}/test`);
+    expect(parsedLogs().some((l) => l.event === "automation.preflight_invalid")).toBe(true);
+
+    // 4. Delivery failure logs automation.delivery_failed once with redacted token
+    failDelivery = true;
+    const badDelivery = await api<{ readonly automation: AutomationRecord }>(
+      app,
+      "POST",
+      "/v1/automations",
+      {
+        agent: "ops",
+        name: "Bad Delivery",
+        triggerType: "cron",
+        cronExpr: "0 9 * * *",
+        scriptCommand: `echo "report body"`,
+        deliverTarget: "42",
+      },
+    );
+    await api(app, "POST", `/v1/automations/${badDelivery.automation.id}/test`);
+    const deliveryLogs = parsedLogs().filter((l) => l.event === "automation.delivery_failed");
+    expect(deliveryLogs).toHaveLength(1);
+    expect(deliveryLogs[0]).toMatchObject({
+      automationId: badDelivery.automation.id,
+      deliverTarget: "42",
+      error: "deliver failed https://api.telegram.org/bot[REDACTED]/sendRichMessage",
+    });
+    expect(parsedLogs().filter((l) => l.event === "automation.run_failed")).toHaveLength(0);
+
+    // 5. tick() errors are caught and logged instead of rejecting unhandled
+    const listDueSpy = vi.spyOn(app.store, "listDueAutomations").mockImplementationOnce(() => {
+      throw new Error("sqlite busy during tick");
+    });
+    await expect(app.automations.tick()).resolves.toBeUndefined();
+    listDueSpy.mockRestore();
+    expect(
+      parsedLogs().some(
+        (l) => l.event === "automation.tick_failed" && l.error === "sqlite busy during tick",
+      ),
+    ).toBe(true);
+
+    // 6. Agent execution failure logs automation.run_failed
+    const failLines: string[] = [];
+    const failApp = createTestApp({
+      replyMode: "fail_ask",
+      logger: createLogger({ write: (line) => failLines.push(line) }),
+    });
+    await failApp.app.start();
+    cleanups.push(async () => {
+      await failApp.app.stop();
+      rmSync(failApp.home, { recursive: true, force: true });
+    });
+    await api(failApp.app, "POST", "/v1/agents", { slug: "ops", name: "Ops", harness: "mock" });
+    const badRun = await api<{ readonly automation: AutomationRecord }>(
+      failApp.app,
+      "POST",
+      "/v1/automations",
+      {
+        agent: "ops",
+        name: "Agent Boom",
+        triggerType: "cron",
+        cronExpr: "0 9 * * *",
+        prompt: "Trigger boom",
+      },
+    );
+    await api(failApp.app, "POST", `/v1/automations/${badRun.automation.id}/test`);
+    expect(failLines).toHaveLength(1);
+    const runFailLog = JSON.parse(failLines[0]!) as Record<string, unknown>;
+    expect(runFailLog.event).toBe("automation.run_failed");
+    expect(runFailLog.automationId).toBe(badRun.automation.id);
+    expect(runFailLog.error).toBe("agent turn boom");
   });
 });

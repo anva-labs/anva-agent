@@ -3,8 +3,10 @@ import {
   AnvaError,
   type AskResult,
   createAnvaApp,
+  createLogger,
   formatRemainingPercent,
   type HarnessStatus,
+  type RuntimeInfoFile,
   validateSlug,
 } from "@anva/core";
 import { defineCommand } from "citty";
@@ -30,16 +32,65 @@ export const startCommand = defineCommand({
       return;
     }
 
+    const logger = createLogger({ write: (line) => rt.writeErr(line) });
     const app = createAnvaApp({
+      home: rt.env.ANVA_HOME?.trim() || undefined,
       host,
       port,
-      channels: createChannelRouter,
+      logger,
+      channels: (ctx) =>
+        createChannelRouter(ctx, {
+          onError: (error, context) => {
+            const { event, ...fields } = context ?? { event: "channel.error" };
+            logger.error(event, error, fields);
+          },
+        }),
     });
-    const info = await app.start();
+
+    let shuttingDown = false;
+    const onUnhandledRejection = (reason: unknown) => {
+      logger.error("process.unhandled_rejection", reason);
+    };
+    const onUncaughtException = (error: Error) => {
+      logger.error("process.uncaught_exception", error);
+      if (shuttingDown) {
+        process.exit(1);
+      }
+      shuttingDown = true;
+      void app
+        .stop()
+        .catch((stopError) => logger.error("daemon.stop_failed", stopError))
+        .finally(() => process.exit(1));
+    };
+
+    process.on("unhandledRejection", onUnhandledRejection);
+    process.on("uncaughtException", onUncaughtException);
+
+    let info: RuntimeInfoFile;
+    try {
+      info = await app.start();
+    } catch (error) {
+      process.off("unhandledRejection", onUnhandledRejection);
+      process.off("uncaughtException", onUncaughtException);
+      logger.error("daemon.start_failed", error, { host, port });
+      rt.setExitCode(1);
+      return;
+    }
     rt.writeOut(`Anva daemon listening at ${info.url} (home: ${app.paths.home})`);
 
     const shutdown = async () => {
-      await app.stop();
+      if (shuttingDown) {
+        return;
+      }
+      shuttingDown = true;
+      process.off("unhandledRejection", onUnhandledRejection);
+      process.off("uncaughtException", onUncaughtException);
+      try {
+        await app.stop();
+      } catch (error) {
+        logger.error("daemon.stop_failed", error);
+        process.exit(1);
+      }
       process.exit(0);
     };
     process.once("SIGINT", () => void shutdown());

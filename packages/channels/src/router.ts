@@ -13,13 +13,19 @@ import {
   type ChannelSendInput,
   type ChannelSendResult,
   type HarnessInputImage,
+  type LogFields,
   isSilentReply,
   loadAgentEnv,
   setAgentEnvVar,
   type ThreadRecord,
 } from "@anva/core";
 import { TelegramApi } from "./telegram/api.ts";
-import { sendTelegramFile, sendTelegramText, TelegramChannel } from "./telegram/channel.ts";
+import {
+  type ChannelErrorContext,
+  sendTelegramFile,
+  sendTelegramText,
+  TelegramChannel,
+} from "./telegram/channel.ts";
 import { parseSlashCommand } from "./telegram/commands.ts";
 import type { InboundMessage, OutboundTarget } from "./types.ts";
 
@@ -30,7 +36,7 @@ export interface ChannelRouterOptions {
   readonly typingIntervalMs?: number;
   readonly toolFlushThrottleMs?: number;
   readonly mediaGroupDebounceMs?: number;
-  readonly onError?: (error: unknown) => void;
+  readonly onError?: (error: unknown, context?: ChannelErrorContext) => void;
 }
 
 interface ActiveConnection {
@@ -157,7 +163,15 @@ export function createChannelRouter(
   const activeChannelThreads = new Map<string, number>();
   const inboundDispatchChains = new Map<string, Promise<void>>();
   const pendingPairings = new Map<string, { readonly code: string; readonly expiresAt: number }>();
-  const { store, harness, threads, paths } = ctx;
+  const { store, harness, threads, paths, logger } = ctx;
+
+  function reportError(event: string, error: unknown, fields?: LogFields): void {
+    if (options.onError) {
+      options.onError(error, { event, ...fields });
+    } else {
+      logger?.error(event, error, fields);
+    }
+  }
 
   function createTelegramAdapter(conn: ChannelConnectionRecord, token: string): TelegramChannel {
     return new TelegramChannel({
@@ -198,9 +212,19 @@ export function createChannelRouter(
         return "paired";
       },
       onMessage: (msg) => {
-        void handleInbound(msg).catch((error) => options.onError?.(error));
+        void handleInbound(msg).catch((error) =>
+          reportError("channel.inbound_failed", error, {
+            connectionId: msg.connectionId,
+            chatId: msg.externalChatId,
+            ...(msg.externalThreadId ? { externalThreadId: msg.externalThreadId } : {}),
+            messageId: msg.messageId,
+          }),
+        );
       },
-      onError: options.onError,
+      onError: (error, context) => {
+        const { event, ...fields } = context ?? { event: "telegram.error" };
+        reportError(event, error, { connectionId: conn.id, ...fields });
+      },
     });
   }
 
@@ -575,6 +599,13 @@ export function createChannelRouter(
         try {
           await handleSlashCommand(entry, agent, target, parsed.command, parsed.args);
         } catch (error) {
+          reportError("channel.slash_command_failed", error, {
+            connectionId: entry.connection.id,
+            agentSlug: agent.slug,
+            chatId: target.externalChatId,
+            ...(target.externalThreadId ? { externalThreadId: target.externalThreadId } : {}),
+            command: parsed.command,
+          });
           const errMsg =
             error instanceof AnvaError ? `${error.code}: ${error.next}` : String(error);
           await entry.channel.sendText(target, `⚠️ ${errMsg}`);
@@ -638,7 +669,14 @@ export function createChannelRouter(
           const text = steered
             ? "⏩ Steered into the current turn."
             : "⏳ Queued for the next turn.";
-          feedback = channel.sendText(target, text).catch((error) => options.onError?.(error));
+          feedback = channel.sendText(target, text).catch((error) =>
+            reportError("channel.feedback_send_failed", error, {
+              connectionId: entry.connection.id,
+              threadId: thread.id,
+              chatId: target.externalChatId,
+              ...(target.externalThreadId ? { externalThreadId: target.externalThreadId } : {}),
+            }),
+          );
         },
         onToolCall: (toolName) => {
           if (live && !steered) {
@@ -673,6 +711,15 @@ export function createChannelRouter(
         await channel.sendText(target, finalText);
       }
     } catch (error) {
+      if (!(error instanceof AnvaError && error.code === "turn_aborted")) {
+        reportError("channel.turn_failed", error, {
+          connectionId: entry.connection.id,
+          threadId: thread.id,
+          agentSlug: agent.slug,
+          chatId: target.externalChatId,
+          ...(target.externalThreadId ? { externalThreadId: target.externalThreadId } : {}),
+        });
+      }
       const errMsg =
         error instanceof AnvaError
           ? `${error.code}: ${error.next}`
@@ -781,17 +828,24 @@ export function createChannelRouter(
         const env = loadAgentEnv(paths.agentHome(conn.agentSlug));
         const token = env.vars[conn.envKey]?.trim();
         if (!token) {
-          options.onError?.(
+          reportError(
+            "channel.token_missing",
             new AnvaError(
               "channel_token_missing",
               `Skipping Telegram connection ${conn.id} (${conn.agentSlug}): missing ${conn.envKey}.`,
               400,
             ),
+            { connectionId: conn.id, agentSlug: conn.agentSlug, envKey: conn.envKey },
           );
           continue;
         }
         const channel = createTelegramAdapter(conn, token);
-        await channel.api.setMyCommands(TELEGRAM_COMMANDS).catch(() => {});
+        await channel.api.setMyCommands(TELEGRAM_COMMANDS).catch((error) => {
+          reportError("telegram.set_commands_failed", error, {
+            connectionId: conn.id,
+            agentSlug: conn.agentSlug,
+          });
+        });
         active.set(conn.id, { connection: conn, channel });
         await channel.start();
       }
@@ -878,7 +932,12 @@ export function createChannelRouter(
       }
 
       const channel = createTelegramAdapter(saved, token);
-      await channel.api.setMyCommands(TELEGRAM_COMMANDS).catch(() => {});
+      await channel.api.setMyCommands(TELEGRAM_COMMANDS).catch((error) => {
+        reportError("telegram.set_commands_failed", error, {
+          connectionId: saved.id,
+          agentSlug: agent.slug,
+        });
+      });
       active.set(saved.id, { connection: saved, channel });
       await channel.start();
 
@@ -950,6 +1009,7 @@ export function createChannelRouter(
       await entry.channel.renameTopic(
         { externalChatId: route.externalChatId, externalThreadId: route.externalThreadId },
         title,
+        threadId,
       );
     },
   };

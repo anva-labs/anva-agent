@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   AnvaStore,
   createOarHarnessAdapter,
+  createLogger,
   type HarnessAdapter,
   type HarnessInputImage,
   type HarnessOpenOptions,
@@ -2193,5 +2194,292 @@ describe("ChannelRouter + TelegramChannel", () => {
       "unfinished answer",
     ]);
     await waitFor(() => messagesFor(78).includes("unfinished answer"));
+  });
+
+  it("reports polling, attachment, turn, segment, tool-trace, and topic-rename errors via logger while ignoring benign no-ops", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-router-logging-"));
+    const paths = resolveAnvaPaths(home);
+    const store = new AnvaStore(paths.db);
+    const logLines: string[] = [];
+    const logger = createLogger({ write: (line) => logLines.push(line) });
+    const parsedLogs = () => logLines.map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    let mode: "segment_and_tool_fail" | "reply_400" | "normal" = "normal";
+    const mockHarness: HarnessAdapter = {
+      has: (id) => id === "mock",
+      refusesEnv: () => false,
+      catalog: () => Promise.resolve([]),
+      probe: () =>
+        Promise.resolve({
+          id: "mock",
+          name: "Mock",
+          installed: true,
+          noEnv: false,
+          auth: { kind: "signed_in" },
+        }),
+      models: () => Promise.resolve({ kind: "ok", models: [] }),
+      open: (_openOpts, callbacks) => {
+        const handle: HarnessSessionHandle = {
+          id: "sess_log",
+          supportsImages: false,
+          deliver: () => {
+            if (mode === "segment_and_tool_fail") {
+              setTimeout(() => {
+                callbacks.onTextDelta("segment text");
+                callbacks.onToolCallStarted?.("read");
+                setTimeout(() => {
+                  callbacks.onToolCallStarted?.("bash");
+                  callbacks.onTextDelta("final ok");
+                  callbacks.onTurnEnded({ kind: "completed" });
+                }, 25);
+              }, 0);
+              return Promise.resolve("prompted");
+            }
+            queueMicrotask(() => {
+              if (mode === "reply_400") {
+                callbacks.onTextDelta("trigger-400");
+              } else {
+                callbacks.onTextDelta("ok");
+              }
+              callbacks.onTurnEnded({ kind: "completed" });
+            });
+            return Promise.resolve("prompted");
+          },
+          abort: () => Promise.resolve(),
+          dispose: () => Promise.resolve(),
+          contextUsage: () => null,
+          activeModel: () => "mock-1",
+          isRunning: () => false,
+        };
+        return Promise.resolve(handle);
+      },
+    };
+
+    const threads = new ThreadManager({
+      store,
+      harness: mockHarness,
+      paths,
+      logger,
+      getApiConfig: () => ({ url: "http://127.0.0.1:1", token: "tok" }),
+    });
+
+    const queue: TelegramUpdate[] = [];
+    let notifyPoll: (() => void) | null = null;
+    let pollFailOnce = true;
+    let topicRenameResponse: { readonly ok: boolean; readonly description?: string } = {
+      ok: false,
+      description: "Bad Request: TOPIC_NOT_MODIFIED",
+    };
+    let toolEditCount = 0;
+
+    const pushUpdate = (update: TelegramUpdate) => {
+      queue.push(update);
+      const wake = notifyPoll;
+      notifyPoll = null;
+      wake?.();
+    };
+
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const match = /\/bot([^/]+)\/([A-Za-z0-9_]+)$/.exec(url);
+      const method = match?.[2] ?? "";
+      const body =
+        typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+
+      if (method === "getUpdates") {
+        if (pollFailOnce) {
+          pollFailOnce = false;
+          throw new Error(`network down for ${url}`);
+        }
+        if (queue.length === 0) {
+          await new Promise<void>((resolve) => {
+            notifyPoll = resolve;
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                if (notifyPoll === resolve) notifyPoll = null;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+        }
+        if (init?.signal?.aborted) {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          throw err;
+        }
+        return Response.json({ ok: true, result: queue.splice(0, queue.length) });
+      }
+      if (method === "getMe") {
+        return Response.json({
+          ok: true,
+          result: { id: 777, is_bot: true, first_name: "LogBot", username: "log_bot" },
+        });
+      }
+      if (method === "getFile") {
+        return Response.json(
+          { ok: false, error_code: 400, description: "Bad Request: wrong file_id" },
+          { status: 400 },
+        );
+      }
+      if (method === "sendMessage") {
+        return Response.json({ ok: true, result: { message_id: 2001 } });
+      }
+      if (method === "editMessageText") {
+        toolEditCount += 1;
+        if (toolEditCount === 1) {
+          return Response.json(
+            { ok: false, error_code: 400, description: "Bad Request: message is not modified" },
+            { status: 400 },
+          );
+        }
+        return Response.json(
+          { ok: false, error_code: 400, description: "Bad Request: message to edit not found" },
+          { status: 400 },
+        );
+      }
+      if (method === "sendRichMessage") {
+        const md = (body.rich_message as { markdown?: string } | undefined)?.markdown ?? "";
+        if (md === "segment text" || md === "trigger-400") {
+          return Response.json(
+            { ok: false, error_code: 400, description: "Bad Request: message is too long" },
+            { status: 400 },
+          );
+        }
+        return Response.json({ ok: true, result: { message_id: 2002 } });
+      }
+      if (method === "editForumTopic") {
+        if (!topicRenameResponse.ok) {
+          return Response.json(
+            { ok: false, error_code: 400, description: topicRenameResponse.description },
+            { status: 400 },
+          );
+        }
+        return Response.json({ ok: true, result: true });
+      }
+      return Response.json({ ok: true, result: true });
+    }) as typeof fetch;
+
+    // Pass logger via ctx (no explicit options.onError) to verify ctx.logger fallback
+    const router = createChannelRouter(
+      { store, harness: mockHarness, threads, paths, logger },
+      { fetchImpl, toolFlushThrottleMs: 0 },
+    );
+    cleanups.push(async () => {
+      await router.stop();
+      await threads.shutdown();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    store.createAgent({ slug: "ops", name: "Ops", defaultHarness: "mock" });
+    setAgentEnvVar(paths.agentEnv("ops"), "TELEGRAM_BOT_TOKEN", "999888:SUPER_SECRET_BOT_TOKEN");
+    setAgentEnvVar(paths.agentEnv("ops"), "TELEGRAM_ALLOWED_USER_IDS", "42");
+    const conn = await router.connect({ platform: "telegram", agentSlug: "ops" });
+
+    // 1. Poll error logged with connectionId and redacted bot token
+    await waitFor(() => parsedLogs().some((l) => l.event === "telegram.poll_failed"));
+    const pollLog = parsedLogs().find((l) => l.event === "telegram.poll_failed")!;
+    expect(pollLog.connectionId).toBe(conn.id);
+    expect(pollLog.error).toBe(
+      "network down for https://api.telegram.org/bot[REDACTED]/getUpdates",
+    );
+    expect(logLines.join("\n")).not.toContain("SUPER_SECRET_BOT_TOKEN");
+
+    // 2. Attachment download failure + benign tool-trace "message is not modified" skipped + segment failure logged
+    mode = "segment_and_tool_fail";
+    pushUpdate({
+      update_id: 1,
+      message: {
+        message_id: 10,
+        message_thread_id: 55,
+        chat: { id: 42, type: "private" },
+        from: { id: 42, is_bot: false, first_name: "Alice" },
+        date: 4000,
+        caption: "with attachment",
+        photo: [{ file_id: "bad_file_1", width: 100, height: 100 }],
+      },
+    });
+    await waitFor(() => parsedLogs().some((l) => l.event === "telegram.segment_send_failed"));
+    expect(
+      parsedLogs().some(
+        (l) =>
+          l.event === "telegram.attachment_download_failed" &&
+          l.connectionId === conn.id &&
+          l.fileId === "bad_file_1",
+      ),
+    ).toBe(true);
+    // Tool-trace benign "message is not modified" must NOT be logged
+    await waitFor(() => toolEditCount === 1);
+    expect(parsedLogs().filter((l) => l.event === "telegram.tool_trace_failed")).toHaveLength(0);
+
+    // 3. Turn reply 400 error logged with connectionId, threadId, status, errorCode
+    //    AND second tool-trace edit error (non-benign) would be logged if triggered
+    mode = "reply_400";
+    pushUpdate({
+      update_id: 2,
+      message: {
+        message_id: 11,
+        message_thread_id: 55,
+        chat: { id: 42, type: "private" },
+        from: { id: 42, is_bot: false, first_name: "Alice" },
+        date: 4001,
+        text: "please reply",
+      },
+    });
+    await waitFor(() => parsedLogs().some((l) => l.event === "channel.turn_failed"));
+    const route = store.getChannelRoute(conn.id, "42", "55")!;
+    const turnLog = parsedLogs().find((l) => l.event === "channel.turn_failed")!;
+    expect(turnLog).toMatchObject({
+      connectionId: conn.id,
+      threadId: route.threadId,
+      agentSlug: "ops",
+      status: 400,
+      errorCode: 400,
+      error: "Bad Request: message is too long",
+    });
+
+    // 4. Benign TOPIC_NOT_MODIFIED is quiet; real topic rename failure is logged with threadId
+    await router.renameThreadTopic?.(route.threadId, "Same Title");
+    expect(parsedLogs().filter((l) => l.event === "telegram.topic_rename_failed")).toHaveLength(0);
+
+    topicRenameResponse = { ok: false, description: "Bad Request: chat not found" };
+    await router.renameThreadTopic?.(route.threadId, "New Title");
+    const renameLogs = parsedLogs().filter((l) => l.event === "telegram.topic_rename_failed");
+    expect(renameLogs).toHaveLength(1);
+    expect(renameLogs[0]).toMatchObject({
+      connectionId: conn.id,
+      threadId: route.threadId,
+      chatId: "42",
+      externalThreadId: "55",
+      status: 400,
+      errorCode: 400,
+      error: "Bad Request: chat not found",
+    });
+
+    // 5. Real (non-benign) tool-trace failure IS logged
+    mode = "segment_and_tool_fail";
+    pushUpdate({
+      update_id: 3,
+      message: {
+        message_id: 12,
+        message_thread_id: 55,
+        chat: { id: 42, type: "private" },
+        from: { id: 42, is_bot: false, first_name: "Alice" },
+        date: 4002,
+        text: "trigger tool trace error",
+      },
+    });
+    await waitFor(() => parsedLogs().some((l) => l.event === "telegram.tool_trace_failed"));
+    const toolLog = parsedLogs().find((l) => l.event === "telegram.tool_trace_failed")!;
+    expect(toolLog).toMatchObject({
+      connectionId: conn.id,
+      chatId: "42",
+      externalThreadId: "55",
+      status: 400,
+      errorCode: 400,
+      error: "Bad Request: message to edit not found",
+    });
   });
 });

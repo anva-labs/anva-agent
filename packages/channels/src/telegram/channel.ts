@@ -1,4 +1,5 @@
 import { extname, join } from "node:path";
+import type { LogFields, LogFieldValue } from "@anva/core";
 import type {
   InboundAttachment,
   InboundMessage,
@@ -8,6 +9,11 @@ import type {
 import { TelegramApi, TelegramApiError, type TelegramMessage } from "./api.ts";
 
 export type InboundAuthDecision = "allow" | "paired" | "deny";
+
+export interface ChannelErrorContext {
+  readonly event: string;
+  readonly [key: string]: LogFieldValue;
+}
 
 export interface TelegramChannelOptions {
   readonly connectionId: string;
@@ -21,7 +27,7 @@ export interface TelegramChannelOptions {
   readonly fetchImpl?: typeof fetch;
   readonly authorizeInbound?: (senderId: string, text: string) => InboundAuthDecision;
   readonly onMessage: (msg: InboundMessage) => void | Promise<void>;
-  readonly onError?: (error: unknown) => void;
+  readonly onError?: (error: unknown, context?: ChannelErrorContext) => void;
 }
 
 const DEFAULT_TYPING_INTERVAL_MS = 4500;
@@ -30,6 +36,14 @@ const DEFAULT_MEDIA_GROUP_DEBOUNCE_MS = 350;
 const TELEGRAM_CAPTION_LIMIT = 1000;
 const TELEGRAM_TOOL_TRACE_LIMIT = 3900;
 const MAX_BACKOFF_MS = 30_000;
+
+function isBenignTelegramError(error: unknown): boolean {
+  if (!(error instanceof TelegramApiError)) {
+    return false;
+  }
+  const msg = error.message.toLowerCase();
+  return msg.includes("message is not modified") || msg.includes("topic_not_modified");
+}
 
 interface PendingMediaGroup {
   readonly items: InboundMessage[];
@@ -254,7 +268,7 @@ export class TelegramChannel {
   private readonly mediaGroupDebounceMs: number;
   private readonly authorizeInbound?: (senderId: string, text: string) => InboundAuthDecision;
   private readonly onMessage: (msg: InboundMessage) => void | Promise<void>;
-  private readonly onError?: (error: unknown) => void;
+  private readonly onError?: (error: unknown, context?: ChannelErrorContext) => void;
 
   private running = false;
   private pollAbort: AbortController | null = null;
@@ -387,8 +401,13 @@ export class TelegramChannel {
               text,
             });
           }
-        } catch {
-          // Ignore transient Telegram failure on tool trace updates.
+        } catch (error) {
+          if (!isBenignTelegramError(error)) {
+            this.reportError("telegram.tool_trace_failed", error, {
+              chatId: target.externalChatId,
+              ...(target.externalThreadId ? { externalThreadId: target.externalThreadId } : {}),
+            });
+          }
         }
       });
 
@@ -435,8 +454,12 @@ export class TelegramChannel {
           try {
             await this.sendText(target, trimmed);
             return true;
-          } catch {
+          } catch (error) {
             segmentSendFailed = true;
+            this.reportError("telegram.segment_send_failed", error, {
+              chatId: target.externalChatId,
+              ...(target.externalThreadId ? { externalThreadId: target.externalThreadId } : {}),
+            });
             return false;
           }
         });
@@ -482,7 +505,7 @@ export class TelegramChannel {
       .catch(() => {});
   }
 
-  async renameTopic(target: OutboundTarget, title: string): Promise<void> {
+  async renameTopic(target: OutboundTarget, title: string, threadId?: string): Promise<void> {
     if (!target.externalThreadId) {
       return;
     }
@@ -492,11 +515,27 @@ export class TelegramChannel {
         messageThreadId: target.externalThreadId,
         name: title,
       })
-      .catch(() => {});
+      .catch((error) => {
+        if (!isBenignTelegramError(error)) {
+          this.reportError("telegram.topic_rename_failed", error, {
+            ...(threadId ? { threadId } : {}),
+            chatId: target.externalChatId,
+            externalThreadId: target.externalThreadId,
+          });
+        }
+      });
   }
 
   async sendFile(target: OutboundTarget, filePath: string, caption?: string): Promise<string[]> {
     return sendTelegramFile(this.api, target, filePath, caption);
+  }
+
+  private reportError(event: string, error: unknown, fields?: LogFields): void {
+    this.onError?.(error, {
+      event,
+      connectionId: this.connectionId,
+      ...fields,
+    });
   }
 
   private async pollLoop(): Promise<void> {
@@ -527,7 +566,7 @@ export class TelegramChannel {
         if (error instanceof Error && error.name === "AbortError") {
           continue;
         }
-        this.onError?.(error);
+        this.reportError("telegram.poll_failed", error);
         const waitMs =
           error instanceof TelegramApiError && error.retryAfterSec
             ? error.retryAfterSec * 1000
@@ -557,7 +596,11 @@ export class TelegramChannel {
     try {
       await this.onMessage(inbound);
     } catch (error) {
-      this.onError?.(error);
+      this.reportError("telegram.inbound_dispatch_failed", error, {
+        chatId: inbound.externalChatId,
+        ...(inbound.externalThreadId ? { externalThreadId: inbound.externalThreadId } : {}),
+        messageId: inbound.messageId,
+      });
     }
   }
 
@@ -638,7 +681,12 @@ export class TelegramChannel {
             const localPath = await this.api.downloadFile(info.file_path, destPath);
             return { ...att, localPath };
           } catch (error) {
-            this.onError?.(error);
+            this.reportError("telegram.attachment_download_failed", error, {
+              chatId: String(msg.chat.id),
+              ...(externalThreadId ? { externalThreadId } : {}),
+              messageId: String(msg.message_id),
+              fileId: att.fileId,
+            });
             return att;
           }
         }),

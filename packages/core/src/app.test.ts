@@ -7,6 +7,10 @@ import { scriptedRuntime } from "@botiverse/oar/testing";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { type AnvaApp, createAnvaApp, writeRestartNotice } from "./app.ts";
 import type { ChannelBridge, ChannelSendInput } from "./channels/types.ts";
+import { createLogger } from "./logger.ts";
+import { resolveAnvaPaths } from "./paths.ts";
+import { ThreadManager } from "./runtime/thread-manager.ts";
+import { AnvaStore } from "./store/db.ts";
 import {
   createOarHarnessAdapter,
   type HarnessAdapter,
@@ -1870,5 +1874,310 @@ describe("noEnv rejection and prompt snapshot freezing", () => {
     expect(app2.store.getThread("th_legacy_v6")?.promptSnapshotHash).toBe(backfilledHash);
     expect(mock2.opens[0]?.appendSystemPrompt).toBe(mock1.opens[0]?.appendSystemPrompt);
     expect(mock2.opens[0]?.appendSystemPrompt).not.toContain("# Legacy Memory v2");
+  });
+});
+
+describe("daemon error logging", () => {
+  it("logs unexpected HTTP 500 errors and topic-rename failures without logging routine 4xx errors", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-log-http-"));
+    const lines: string[] = [];
+    const logger = createLogger({ write: (line) => lines.push(line) });
+
+    const harness: HarnessAdapter = {
+      has: (id) => id === "mock",
+      refusesEnv: () => false,
+      catalog: () =>
+        Promise.reject(new Error("catalog exploded with Bearer secret_token_12345678")),
+      probe: () =>
+        Promise.resolve({
+          id: "mock",
+          name: "Mock",
+          installed: true,
+          noEnv: false,
+          auth: { kind: "signed_in" },
+        }),
+      models: () => Promise.resolve({ kind: "ok", models: [] }),
+      open: () => Promise.reject(new Error("unused")),
+    };
+
+    const app = createAnvaApp({
+      home,
+      port: 0,
+      harness,
+      logger,
+      channels: (): ChannelBridge => ({
+        start: () => Promise.resolve(),
+        stop: () => Promise.resolve(),
+        listConnections: () => [],
+        connect: () => Promise.reject(new Error("unused")),
+        disconnect: () => Promise.resolve(),
+        send: () => Promise.reject(new Error("unused")),
+        renameThreadTopic: () => Promise.reject(new Error("telegram rename boom")),
+      }),
+    });
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+    await app.start();
+
+    // Routine 401 and 404 errors must stay quiet
+    const unauth = await fetch(`${app.url}/v1/agents`);
+    expect(unauth.status).toBe(401);
+    const notFound = await api(app, "GET", "/v1/threads/th_missing");
+    expect(notFound.status).toBe(404);
+    expect(lines).toHaveLength(0);
+
+    // Unexpected 500 is logged with redacted error detail
+    const serverErr = await api(app, "GET", "/v1/harnesses");
+    expect(serverErr.status).toBe(500);
+    expect(lines).toHaveLength(1);
+    const httpLog = JSON.parse(lines[0]!) as Record<string, unknown>;
+    expect(httpLog.event).toBe("http.internal_error");
+    expect(httpLog.method).toBe("GET");
+    expect(httpLog.path).toBe("/v1/harnesses");
+    expect(httpLog.status).toBe(500);
+    expect(httpLog.error).toBe("catalog exploded with Bearer [REDACTED]");
+    expect(lines[0]).not.toContain("secret_token_12345678");
+
+    // Topic rename failure on PATCH /v1/threads/:id/title is logged without failing the request
+    await api(app, "POST", "/v1/agents", { slug: "a", name: "A", harness: "mock" });
+    const thread = app.store.createThread({
+      agentSlug: "a",
+      title: "Old",
+      source: "channel",
+      harness: "mock",
+    });
+    const renamed = await api(app, "PATCH", `/v1/threads/${thread.id}/title`, { title: "New" });
+    expect(renamed.status).toBe(200);
+    expect(lines).toHaveLength(2);
+    const renameLog = JSON.parse(lines[1]!) as Record<string, unknown>;
+    expect(renameLog.event).toBe("channel.topic_rename_failed");
+    expect(renameLog.threadId).toBe(thread.id);
+    expect(renameLog.error).toBe("telegram rename boom");
+  });
+
+  it("logs restart-notice delivery, background-reply delivery, parent-wakeup, and prompt-refresh failures", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-log-runtime-"));
+    const lines: string[] = [];
+    const logger = createLogger({ write: (line) => lines.push(line) });
+    const parsedLogs = () => lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    let failParentOpen = false;
+    let triggerAutoCompactOnNextTurn = false;
+    const harness: HarnessAdapter = {
+      has: (id) => id === "mock",
+      refusesEnv: () => false,
+      catalog: () => Promise.resolve([]),
+      probe: () =>
+        Promise.resolve({
+          id: "mock",
+          name: "Mock",
+          installed: true,
+          noEnv: false,
+          auth: { kind: "signed_in" },
+        }),
+      models: () => Promise.resolve({ kind: "ok", models: [] }),
+      open: (openOpts, callbacks) => {
+        if (failParentOpen && openOpts.resume === "sess_parent_fail") {
+          return Promise.reject(new Error("parent resume exploded"));
+        }
+        const id = openOpts.resume ?? `sess_${Math.random().toString(36).slice(2, 8)}`;
+        const handle: HarnessSessionHandle = {
+          id,
+          supportsImages: false,
+          deliver: (text) => {
+            queueMicrotask(() => {
+              if (triggerAutoCompactOnNextTurn) {
+                triggerAutoCompactOnNextTurn = false;
+                callbacks.onCompactionEnded?.("completed");
+              }
+              callbacks.onTextDelta(`reply:${text}`);
+              callbacks.onTurnEnded({ kind: "completed" });
+            });
+            return Promise.resolve("prompted");
+          },
+          abort: () => Promise.resolve(),
+          dispose: () => Promise.resolve(),
+          contextUsage: () => null,
+          activeModel: () => "mock-1",
+          isRunning: () => false,
+        };
+        return Promise.resolve(handle);
+      },
+    };
+
+    let sendShouldFail = true;
+    const mockChannels = (): ChannelBridge => ({
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      listConnections: () => [],
+      connect: () => Promise.reject(new Error("unused")),
+      disconnect: () => Promise.resolve(),
+      send: () => {
+        if (sendShouldFail) {
+          return Promise.reject(
+            new Error("send failed at https://api.telegram.org/bot12345:SECRET/sendRichMessage"),
+          );
+        }
+        return Promise.resolve({
+          connectionId: "ch_1",
+          externalChatId: "42",
+          externalThreadId: "",
+          messageIds: ["m1"],
+        });
+      },
+    });
+
+    // Seed agent, channel-bound thread, and fresh restart notice before app.start()
+    const seedPaths = resolveAnvaPaths(home);
+    mkdirSync(seedPaths.agentHome("ops"), { recursive: true });
+    writeFileSync(join(seedPaths.agentHome("ops"), "MEMORY.md"), "# v1\n", "utf8");
+    const seedStore = new AnvaStore(seedPaths.db);
+    seedStore.createAgent({ slug: "ops", name: "Ops", defaultHarness: "mock" });
+    const conn = seedStore.createChannelConnection({
+      platform: "telegram",
+      agentSlug: "ops",
+      botId: "777",
+      botName: "@bot",
+      envKey: "TELEGRAM_BOT_TOKEN",
+    });
+    const boundParent = seedStore.createThread({
+      agentSlug: "ops",
+      title: "Bound Parent",
+      source: "channel",
+      harness: "mock",
+    });
+    seedStore.upsertChannelRoute({
+      connectionId: conn.id,
+      externalChatId: "42",
+      externalThreadId: "",
+      threadId: boundParent.id,
+    });
+    seedStore.close();
+    writeRestartNotice(seedPaths.restartNotice, {
+      threadId: boundParent.id,
+      requestedAt: Date.now(),
+    });
+
+    const app = createAnvaApp({
+      home,
+      port: 0,
+      harness,
+      channels: mockChannels,
+      logger,
+    });
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+    await app.start();
+
+    // 1. Restart notice failure logged & token redacted
+    expect(parsedLogs().some((l) => l.event === "app.restart_notice_failed")).toBe(true);
+    const restartLog = parsedLogs().find((l) => l.event === "app.restart_notice_failed")!;
+    expect(restartLog.threadId).toBe(boundParent.id);
+    expect(restartLog.error).toBe(
+      "send failed at https://api.telegram.org/bot[REDACTED]/sendRichMessage",
+    );
+
+    // 2. Background reply delivery failure on child completion wakeup logged once (no duplicate)
+    await api(app, "POST", "/v1/ask", {
+      agent: "ops",
+      parentThreadId: boundParent.id,
+      prompt: "child work",
+    });
+    await waitUntil(() => parsedLogs().some((l) => l.event === "app.background_reply_failed"));
+    expect(
+      parsedLogs().filter(
+        (l) =>
+          l.event === "app.background_reply_failed" || l.event === "thread.background_reply_failed",
+      ),
+    ).toHaveLength(1);
+
+    // 3. Parent notice wakeup failure (non-thread_busy) logged
+    const failingParent = app.store.createThread({
+      agentSlug: "ops",
+      title: "Failing Parent",
+      source: "cli",
+      harness: "mock",
+    });
+    app.store.bindThreadSession(failingParent.id, { nativeSessionId: "sess_parent_fail" });
+    failParentOpen = true;
+    await api(app, "POST", "/v1/ask", {
+      agent: "ops",
+      parentThreadId: failingParent.id,
+      prompt: "child work 2",
+    });
+    await waitUntil(() =>
+      parsedLogs().some(
+        (l) => l.event === "thread.parent_notice_failed" && l.threadId === failingParent.id,
+      ),
+    );
+    const wakeupLog = parsedLogs().find(
+      (l) => l.event === "thread.parent_notice_failed" && l.threadId === failingParent.id,
+    )!;
+    expect(wakeupLog.noticeCount).toBe(1);
+    expect(wakeupLog.error).toContain("parent resume exploded");
+
+    // 4. Prompt-refresh failure after auto-compaction logged while turn still settles
+    sendShouldFail = false;
+    const refreshThread = await api<{ readonly threadId: string }>(app, "POST", "/v1/ask", {
+      agent: "ops",
+      prompt: "turn 1",
+      wait: true,
+    });
+    const memPath = join(app.paths.agentHome("ops"), "MEMORY.md");
+    rmSync(memPath);
+    mkdirSync(memPath); // force readMemory EISDIR
+    triggerAutoCompactOnNextTurn = true;
+    const turn2 = await api(app, "POST", "/v1/ask", {
+      threadId: refreshThread.data.threadId,
+      prompt: "turn 2",
+      wait: true,
+    });
+    expect(turn2.status).toBe(200);
+    expect(
+      parsedLogs().some(
+        (l) =>
+          l.event === "thread.prompt_refresh_failed" && l.threadId === refreshThread.data.threadId,
+      ),
+    ).toBe(true);
+    rmSync(memPath, { recursive: true, force: true });
+    writeFileSync(memPath, "# v2\n", "utf8");
+
+    // 5. Direct ThreadManager onBackgroundReply rejection is also logged
+    const directLines: string[] = [];
+    const directManager = new ThreadManager({
+      store: app.store,
+      harness,
+      paths: app.paths,
+      logger: createLogger({ write: (line) => directLines.push(line) }),
+      getApiConfig: () => ({ url: app.url, token: app.token }),
+      onBackgroundReply: () => Promise.reject(new Error("direct bg callback boom")),
+    });
+    cleanups.push(() => directManager.shutdown());
+    const directParent = app.store.createThread({
+      agentSlug: "ops",
+      title: "Direct Parent",
+      source: "cli",
+      harness: "mock",
+    });
+    await directManager.ask({
+      agentSlug: "ops",
+      parentThreadId: directParent.id,
+      notifyParentThreadId: directParent.id,
+      prompt: "direct child",
+      async: true,
+    });
+    await waitUntil(() =>
+      directLines.some(
+        (line) =>
+          (JSON.parse(line) as Record<string, unknown>).event === "thread.background_reply_failed",
+      ),
+    );
+    const directLog = JSON.parse(directLines[0]!) as Record<string, unknown>;
+    expect(directLog.threadId).toBe(directParent.id);
+    expect(directLog.error).toBe("direct bg callback boom");
   });
 });
