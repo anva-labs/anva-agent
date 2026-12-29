@@ -7,7 +7,7 @@ export interface AnvaLogger {
   error(event: string, error?: unknown, fields?: LogFields): void;
 }
 
-export interface StderrLoggerOptions {
+export interface LoggerOptions {
   readonly write?: (line: string) => void;
   readonly now?: () => Date;
 }
@@ -111,7 +111,7 @@ export function formatErrorLogLine(
   return JSON.stringify(record);
 }
 
-export function createStderrLogger(options: StderrLoggerOptions = {}): AnvaLogger {
+export function createLogger(options: LoggerOptions = {}): AnvaLogger {
   const write =
     options.write ??
     ((line: string) => {

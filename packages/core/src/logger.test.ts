@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { AnvaError } from "./errors.ts";
-import { createStderrLogger, formatErrorLogLine, redactSecrets } from "./logger.ts";
+import { createLogger, formatErrorLogLine, redactSecrets } from "./logger.ts";
 
 describe("daemon stderr logger", () => {
   it("redacts Telegram bot tokens and Bearer tokens without altering normal paths", () => {
@@ -79,7 +79,7 @@ describe("daemon stderr logger", () => {
       { cause },
     );
     const lines: string[] = [];
-    const logger = createStderrLogger({
+    const logger = createLogger({
       write: (line) => lines.push(line),
       now: fixedNow,
     });
@@ -103,7 +103,7 @@ describe("daemon stderr logger", () => {
   });
 
   it("never throws if the underlying stderr writer fails", () => {
-    const logger = createStderrLogger({
+    const logger = createLogger({
       write: () => {
         throw new Error("EPIPE");
       },

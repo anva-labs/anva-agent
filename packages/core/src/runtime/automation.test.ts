@@ -12,7 +12,7 @@ import {
   type ChannelBridge,
   type ChannelSendInput,
   createAnvaApp,
-  createStderrLogger,
+  createLogger,
   type HarnessAdapter,
   type HarnessOpenOptions,
   type HarnessSessionCallbacks,
@@ -705,7 +705,7 @@ describe("Phase 3 Script-first Automation", () => {
 
   it("logs script failures, timeouts, invalid preflight, delivery failures, run failures, and tick errors without leaking secrets", async () => {
     const lines: string[] = [];
-    const logger = createStderrLogger({ write: (line) => lines.push(line) });
+    const logger = createLogger({ write: (line) => lines.push(line) });
     const parsedLogs = () => lines.map((line) => JSON.parse(line) as Record<string, unknown>);
 
     let failDelivery = false;
@@ -826,7 +826,7 @@ describe("Phase 3 Script-first Automation", () => {
     const failLines: string[] = [];
     const failApp = createTestApp({
       replyMode: "fail_ask",
-      logger: createStderrLogger({ write: (line) => failLines.push(line) }),
+      logger: createLogger({ write: (line) => failLines.push(line) }),
     });
     await failApp.app.start();
     cleanups.push(async () => {

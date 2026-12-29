@@ -7,7 +7,7 @@ import { scriptedRuntime } from "@botiverse/oar/testing";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { type AnvaApp, createAnvaApp, writeRestartNotice } from "./app.ts";
 import type { ChannelBridge, ChannelSendInput } from "./channels/types.ts";
-import { createStderrLogger } from "./logger.ts";
+import { createLogger } from "./logger.ts";
 import { resolveAnvaPaths } from "./paths.ts";
 import { ThreadManager } from "./runtime/thread-manager.ts";
 import { AnvaStore } from "./store/db.ts";
@@ -1881,7 +1881,7 @@ describe("daemon error logging", () => {
   it("logs unexpected HTTP 500 errors and topic-rename failures without logging routine 4xx errors", async () => {
     const home = mkdtempSync(join(tmpdir(), "anva-log-http-"));
     const lines: string[] = [];
-    const logger = createStderrLogger({ write: (line) => lines.push(line) });
+    const logger = createLogger({ write: (line) => lines.push(line) });
 
     const harness: HarnessAdapter = {
       has: (id) => id === "mock",
@@ -1960,7 +1960,7 @@ describe("daemon error logging", () => {
   it("logs restart-notice delivery, background-reply delivery, parent-wakeup, and prompt-refresh failures", async () => {
     const home = mkdtempSync(join(tmpdir(), "anva-log-runtime-"));
     const lines: string[] = [];
-    const logger = createStderrLogger({ write: (line) => lines.push(line) });
+    const logger = createLogger({ write: (line) => lines.push(line) });
     const parsedLogs = () => lines.map((line) => JSON.parse(line) as Record<string, unknown>);
 
     let failParentOpen = false;
@@ -2152,7 +2152,7 @@ describe("daemon error logging", () => {
       store: app.store,
       harness,
       paths: app.paths,
-      logger: createStderrLogger({ write: (line) => directLines.push(line) }),
+      logger: createLogger({ write: (line) => directLines.push(line) }),
       getApiConfig: () => ({ url: app.url, token: app.token }),
       onBackgroundReply: () => Promise.reject(new Error("direct bg callback boom")),
     });

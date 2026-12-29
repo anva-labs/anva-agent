@@ -4,7 +4,7 @@ import { join } from "node:path";
 import {
   AnvaStore,
   createOarHarnessAdapter,
-  createStderrLogger,
+  createLogger,
   type HarnessAdapter,
   type HarnessInputImage,
   type HarnessOpenOptions,
@@ -2201,7 +2201,7 @@ describe("ChannelRouter + TelegramChannel", () => {
     const paths = resolveAnvaPaths(home);
     const store = new AnvaStore(paths.db);
     const logLines: string[] = [];
-    const logger = createStderrLogger({ write: (line) => logLines.push(line) });
+    const logger = createLogger({ write: (line) => logLines.push(line) });
     const parsedLogs = () => logLines.map((line) => JSON.parse(line) as Record<string, unknown>);
 
     let mode: "segment_and_tool_fail" | "reply_400" | "normal" = "normal";

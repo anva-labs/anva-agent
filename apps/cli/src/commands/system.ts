@@ -3,7 +3,7 @@ import {
   AnvaError,
   type AskResult,
   createAnvaApp,
-  createStderrLogger,
+  createLogger,
   formatRemainingPercent,
   type HarnessStatus,
   type RuntimeInfoFile,
@@ -32,7 +32,7 @@ export const startCommand = defineCommand({
       return;
     }
 
-    const logger = createStderrLogger({ write: (line) => rt.writeErr(line) });
+    const logger = createLogger({ write: (line) => rt.writeErr(line) });
     const app = createAnvaApp({
       home: rt.env.ANVA_HOME?.trim() || undefined,
       host,
