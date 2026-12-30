@@ -1871,4 +1871,51 @@ describe("noEnv rejection and prompt snapshot freezing", () => {
     expect(mock2.opens[0]?.appendSystemPrompt).toBe(mock1.opens[0]?.appendSystemPrompt);
     expect(mock2.opens[0]?.appendSystemPrompt).not.toContain("# Legacy Memory v2");
   });
+
+  it("filters GET /v1/threads by status so long-running threads are not pushed past the default limit", async () => {
+    const home = mkdtempSync(join(tmpdir(), "anva-thread-status-filter-"));
+    const mock = createPromptCacheHarness();
+    const app = createAnvaApp({ home, port: 0, harness: mock.harness });
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+    await app.start();
+
+    await api(app, "POST", "/v1/agents", { slug: "ops", name: "Ops", harness: "cache-mock" });
+    const longRunning = app.store.createThread({
+      agentSlug: "ops",
+      title: "Long running task",
+      harness: "cache-mock",
+    });
+    const baseTime = Date.now() - 100_000;
+    app.store.markThreadTurnStarted(longRunning.id, baseTime);
+
+    // Create 60 newer idle threads so the running thread falls outside default top-50 ordering
+    for (let i = 0; i < 60; i += 1) {
+      app.store.createThread({
+        agentSlug: "ops",
+        title: `Idle thread #${i}`,
+        harness: "cache-mock",
+      });
+    }
+
+    const unfiltered = await api<{ readonly threads: Array<{ readonly id: string }> }>(
+      app,
+      "GET",
+      "/v1/threads",
+    );
+    expect(unfiltered.data.threads.some((t) => t.id === longRunning.id)).toBe(false);
+
+    const runningOnly = await api<{ readonly threads: Array<{ readonly id: string }> }>(
+      app,
+      "GET",
+      "/v1/threads?status=running&limit=200",
+    );
+    expect(runningOnly.data.threads.map((t) => t.id)).toEqual([longRunning.id]);
+
+    const invalid = await api<{ readonly error: string }>(app, "GET", "/v1/threads?status=bogus");
+    expect(invalid.status).toBe(400);
+    expect(invalid.data.error).toBe("invalid_request");
+  });
 });

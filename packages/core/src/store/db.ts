@@ -491,6 +491,7 @@ export class AnvaStore {
     options: {
       readonly agentSlug?: string;
       readonly parentThreadId?: string;
+      readonly status?: ThreadStatus;
       readonly limit?: number;
     } = {},
   ): ThreadRecord[] {
@@ -504,6 +505,10 @@ export class AnvaStore {
     if (options.parentThreadId) {
       where.push("parent_thread_id = ?");
       params.push(options.parentThreadId);
+    }
+    if (options.status) {
+      where.push("status = ?");
+      params.push(options.status);
     }
     const whereClause = where.length > 0 ? `WHERE ${where.join(" AND ")} ` : "";
     const rows = this.db
