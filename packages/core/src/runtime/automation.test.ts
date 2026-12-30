@@ -694,4 +694,100 @@ describe("Phase 3 Script-first Automation", () => {
     });
     expect(badRes.status).toBe(400);
   });
+
+  it("rolls back schedule advance if creating the automation run fails", async () => {
+    const { app, home } = createTestApp({ pollMs: 60_000 });
+    await app.start();
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    await api(app, "POST", "/v1/agents", { slug: "ops", name: "Ops", harness: "mock" });
+    const once = app.automations.create({
+      agentSlug: "ops",
+      name: "One-shot rollback test",
+      triggerType: "once",
+      runAt: Date.now() - 1_000,
+      scriptCommand: `echo "ok"`,
+    });
+    const before = app.store.getAutomation(once.id)!;
+    expect(before.enabled).toBe(true);
+    expect(before.nextRunAt).not.toBeNull();
+
+    app.store.db.exec(`
+      CREATE TRIGGER fail_run_insert
+      BEFORE INSERT ON automation_runs
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated run insert failure');
+      END;
+    `);
+
+    await expect(app.automations.tick()).rejects.toThrow("simulated run insert failure");
+
+    const after = app.store.getAutomation(once.id)!;
+    expect(after.enabled).toBe(true);
+    expect(after.nextRunAt).toBe(before.nextRunAt);
+    expect(app.store.listAutomationRuns(once.id)).toHaveLength(0);
+  });
+
+  it("does not advance lastCursorAt when channel delivery fails", async () => {
+    let failDelivery = true;
+    const sent: ChannelSendInput[] = [];
+    const { app, home } = createTestApp({ sent, pollMs: 60_000 });
+    const channels = app.channels!;
+    const origSend = channels.send.bind(channels);
+    channels.send = async (input) => {
+      if (failDelivery) {
+        throw new Error("telegram_delivery_failed");
+      }
+      return origSend(input);
+    };
+    await app.start();
+    cleanups.push(async () => {
+      await app.stop();
+      rmSync(home, { recursive: true, force: true });
+    });
+
+    await api(app, "POST", "/v1/agents", { slug: "ops", name: "Ops", harness: "mock" });
+
+    // Pure-script mode: failed delivery marks run failed and preserves null cursor
+    const scriptJob = app.automations.create({
+      agentSlug: "ops",
+      name: "Pure script delivery",
+      enabled: false,
+      triggerType: "cron",
+      cronExpr: "*/5 * * * *",
+      scriptCommand: `echo "payload"`,
+      deliverTarget: "42",
+    });
+    const scriptFail = await app.automations.test(scriptJob.id);
+    expect(scriptFail.status).toBe("failed");
+    expect(scriptFail.error).toContain("telegram_delivery_failed");
+    expect(scriptFail.scriptStdout).toContain("payload");
+    expect(app.store.getAutomation(scriptJob.id)?.lastCursorAt).toBeNull();
+
+    // Prompt-agent mode: failed delivery marks run failed and preserves null cursor
+    const promptJob = app.automations.create({
+      agentSlug: "ops",
+      name: "Prompt delivery",
+      enabled: false,
+      triggerType: "cron",
+      cronExpr: "*/5 * * * *",
+      prompt: "check health",
+      deliverTarget: "42",
+    });
+    const promptFail = await app.automations.test(promptJob.id);
+    expect(promptFail.status).toBe("failed");
+    expect(promptFail.error).toContain("telegram_delivery_failed");
+    expect(promptFail.threadId).toMatch(/^th_/);
+    expect(app.store.getAutomation(promptJob.id)?.lastCursorAt).toBeNull();
+
+    // Once delivery succeeds, cursor advances normally
+    failDelivery = false;
+    const promptOk = await app.automations.test(promptJob.id);
+    expect(promptOk.status).toBe("succeeded");
+    expect(app.store.getAutomation(promptJob.id)?.lastCursorAt).not.toBeNull();
+    expect(sent).toHaveLength(1);
+  });
 });

@@ -1061,17 +1061,48 @@ export class AnvaStore {
     return toAutomation(row);
   }
 
-  advanceAutomationSchedule(
-    id: string,
-    input: {
-      readonly enabled: boolean;
-      readonly nextRunAt: number | null;
-      readonly updatedAt: number;
-    },
-  ): void {
-    this.db
-      .prepare("UPDATE automations SET enabled = ?, next_run_at = ?, updated_at = ? WHERE id = ?")
-      .run(input.enabled ? 1 : 0, input.nextRunAt, input.updatedAt, id);
+  claimAutomationRun(input: {
+    readonly automationId: string;
+    readonly agentSlug: string;
+    readonly enabled: boolean;
+    readonly nextRunAt: number | null;
+    readonly status: AutomationRunStatus;
+    readonly error?: string | null;
+    readonly startedAt?: number;
+    readonly endedAt?: number | null;
+  }): AutomationRunRecord {
+    const id = createId("ar");
+    const startedAt = input.startedAt ?? Date.now();
+    const error = input.error ?? null;
+    const endedAt = input.endedAt ?? null;
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      this.db
+        .prepare("UPDATE automations SET enabled = ?, next_run_at = ?, updated_at = ? WHERE id = ?")
+        .run(input.enabled ? 1 : 0, input.nextRunAt, startedAt, input.automationId);
+      this.db
+        .prepare(
+          "INSERT INTO automation_runs (id, automation_id, agent_slug, status, error, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(id, input.automationId, input.agentSlug, input.status, error, startedAt, endedAt);
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
+    return {
+      id,
+      automationId: input.automationId,
+      agentSlug: input.agentSlug,
+      status: input.status,
+      scriptExitCode: null,
+      scriptStdout: null,
+      scriptStderr: null,
+      threadId: null,
+      error,
+      startedAt,
+      endedAt,
+    };
   }
 
   deleteAutomation(id: string): boolean {
