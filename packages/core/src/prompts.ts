@@ -49,7 +49,7 @@ function buildRuntimeBlock(ctx: SystemPromptContext): string {
     "Delegation with threads:",
     "- Each new thread has independent context; give it a self-contained prompt.",
     "- Use `ask --thread <id>` for the same topic and send only what has changed.",
-    "- Dispatch the work, reply to the user, and end your turn. Completion notifications wake this thread; reply `NO_REPLY` if you are still waiting for sibling results.",
+    "- Dispatch the work, reply to the user, and end your turn. Completion notifications automatically wake this thread when child tasks finish.",
     "- Parallel threads for the same agent share its working directory; assign one writer per worktree.",
   ];
 

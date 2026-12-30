@@ -9,7 +9,7 @@
     "lint": "vp lint",
     "typecheck": "pnpm -r typecheck",
     "test": "vp test run",
-    "check": "pnpm build && pnpm typecheck && vp check --no-fmt && pnpm test",
+    "check": "pnpm build && pnpm typecheck && vp check && pnpm test",
     "build": "pnpm -r build"
   },
   "devDependencies": {
