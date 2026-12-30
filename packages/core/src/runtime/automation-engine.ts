@@ -376,16 +376,12 @@ export class AutomationEngine {
               })
             : null;
         const nextEnabled = item.triggerType !== "once";
-        this.store.advanceAutomationSchedule(item.id, {
-          enabled: nextEnabled,
-          nextRunAt,
-          updatedAt: now,
-        });
-
         if (this.runningAutomationIds.has(item.id)) {
-          this.store.createAutomationRun({
+          this.store.claimAutomationRun({
             automationId: item.id,
             agentSlug: item.agentSlug,
+            enabled: nextEnabled,
+            nextRunAt,
             status: "skipped",
             error: "Skipped because previous run is still active.",
             startedAt: now,
@@ -394,19 +390,21 @@ export class AutomationEngine {
           continue;
         }
 
-        this.runningAutomationIds.add(item.id);
         const updatedAutomation: AutomationRecord = {
           ...item,
           enabled: nextEnabled,
           nextRunAt,
           updatedAt: now,
         };
-        const run = this.store.createAutomationRun({
+        const run = this.store.claimAutomationRun({
           automationId: item.id,
           agentSlug: item.agentSlug,
+          enabled: nextEnabled,
+          nextRunAt,
           status: item.scriptCommand ? "running_script" : "running_agent",
           startedAt: now,
         });
+        this.runningAutomationIds.add(item.id);
         const execPromise = this.executeRun(updatedAutomation, run).finally(() => {
           this.runningAutomationIds.delete(item.id);
           this.inFlightRuns.delete(execPromise);
@@ -498,17 +496,21 @@ export class AutomationEngine {
         }
 
         if (automation.prompt === null) {
-          const endMs = Date.now();
           this.recordRunUpdate(run.id, {
-            status: "succeeded",
             scriptExitCode: execRes.exitCode,
             scriptStdout: execRes.stdout,
             scriptStderr: execRes.stderr,
+          });
+          if (!preflightOnly) {
+            await this.deliverOutput(automation, run.id, null, execRes.stdout);
+          }
+          const endMs = Date.now();
+          this.recordRunUpdate(run.id, {
+            status: "succeeded",
             endedAt: endMs,
           });
           if (!preflightOnly) {
             this.store.markAutomationCursor(automation.id, endMs);
-            await this.deliverOutput(automation, run.id, null, execRes.stdout);
           }
           return;
         }
@@ -588,6 +590,13 @@ export class AutomationEngine {
         deliverWhen: "after_turn",
       });
 
+      this.recordRunUpdate(run.id, {
+        threadId: askRes.threadId,
+      });
+      if (!askRes.async) {
+        await this.deliverOutput(automation, run.id, askRes.threadId, askRes.reply);
+      }
+
       const endMs = Date.now();
       this.recordRunUpdate(run.id, {
         status: "succeeded",
@@ -595,10 +604,6 @@ export class AutomationEngine {
         endedAt: endMs,
       });
       this.store.markAutomationCursor(automation.id, endMs);
-
-      if (!askRes.async) {
-        await this.deliverOutput(automation, run.id, askRes.threadId, askRes.reply);
-      }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       this.recordRunUpdate(run.id, {
