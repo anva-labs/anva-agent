@@ -1870,5 +1870,6 @@ describe("noEnv rejection and prompt snapshot freezing", () => {
     expect(app2.store.getThread("th_legacy_v6")?.promptSnapshotHash).toBe(backfilledHash);
     expect(mock2.opens[0]?.appendSystemPrompt).toBe(mock1.opens[0]?.appendSystemPrompt);
     expect(mock2.opens[0]?.appendSystemPrompt).not.toContain("# Legacy Memory v2");
+    expect(mock1.opens[0]?.appendSystemPrompt).not.toContain("NO_REPLY");
   });
 });
