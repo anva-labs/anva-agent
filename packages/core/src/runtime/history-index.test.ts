@@ -206,4 +206,46 @@ describe("HistoryIndex (SQLite FTS5 trigram + CJK fallback)", () => {
     });
     expect(excluded.map((h) => h.threadId)).toEqual([oldThread.id]);
   });
+
+  it("deduplicates per thread in SQL so one chatty thread does not starve other matching threads", () => {
+    const { store, index } = createTestIndex();
+    store.createAgent({ slug: "coder", name: "Coder", defaultHarness: "scripted" });
+
+    const chatty = store.createThread({ agentSlug: "coder", title: "Chatty", harness: "scripted" });
+    for (let i = 0; i < 60; i += 1) {
+      store.insertMessage({
+        agentSlug: "coder",
+        threadId: chatty.id,
+        role: "assistant",
+        content: `Chatty hit #${i} mentioning kubernetes cluster and 群聊`,
+      });
+    }
+
+    const otherIds: string[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      const t = store.createThread({
+        agentSlug: "coder",
+        title: `Other ${i}`,
+        harness: "scripted",
+      });
+      otherIds.push(t.id);
+      store.insertMessage({
+        agentSlug: "coder",
+        threadId: t.id,
+        role: "user",
+        content: `Other thread ${i} mentioning kubernetes and 群聊`,
+      });
+    }
+
+    // 3+ char FTS path must return 10 distinct threads rather than collapsing to 1
+    const ftsHits = index.search({ agentSlug: "coder", query: "kubernetes", limit: 10 });
+    expect(ftsHits).toHaveLength(10);
+    expect(new Set(ftsHits.map((h) => h.threadId)).size).toBe(10);
+
+    // <3 char fallback path must also return 10 distinct threads
+    const shortHits = index.search({ agentSlug: "coder", query: "群聊", limit: 10 });
+    expect(shortHits).toHaveLength(10);
+    expect(new Set(shortHits.map((h) => h.threadId)).size).toBe(10);
+    expect(otherIds.some((id) => shortHits.some((h) => h.threadId === id))).toBe(true);
+  });
 });

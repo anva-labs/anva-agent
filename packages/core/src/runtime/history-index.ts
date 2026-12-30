@@ -119,50 +119,66 @@ export class HistoryIndex {
     if (longTerms.length > 0) {
       const ftsExpr = longTerms.map((t) => `"${t.replaceAll('"', '""')}"`).join(" AND ");
       sql = `
-        SELECT m.rowid, m.id, m.agent_slug, m.thread_id, m.role, m.content, m.created_at,
-               t.title AS thread_title, t.source AS thread_source
-        FROM messages_fts
-        JOIN messages m ON m.rowid = messages_fts.rowid
-        JOIN threads t ON t.id = m.thread_id
-        WHERE messages_fts MATCH ? AND ${commonWhere.join(" AND ")}
-        ORDER BY CASE WHEN t.source = 'automation' THEN 1 ELSE 0 END ASC,
-                 bm25(messages_fts) ASC,
-                 m.created_at DESC,
-                 m.rowid DESC
+        WITH matched AS (
+          SELECT m.rowid, m.id, m.agent_slug, m.thread_id, m.role, m.content, m.created_at,
+                 t.title AS thread_title, t.source AS thread_source,
+                 CASE WHEN t.source = 'automation' THEN 1 ELSE 0 END AS is_automation,
+                 bm25(messages_fts) AS rank_score
+          FROM messages_fts
+          JOIN messages m ON m.rowid = messages_fts.rowid
+          JOIN threads t ON t.id = m.thread_id
+          WHERE messages_fts MATCH ? AND ${commonWhere.join(" AND ")}
+        ),
+        ranked AS (
+          SELECT rowid, id, agent_slug, thread_id, role, content, created_at,
+                 thread_title, thread_source, is_automation, rank_score,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY thread_id
+                   ORDER BY rank_score ASC, created_at DESC, rowid DESC
+                 ) AS rn
+          FROM matched
+        )
+        SELECT rowid, id, agent_slug, thread_id, role, content, created_at, thread_title, thread_source
+        FROM ranked
+        WHERE rn = 1
+        ORDER BY is_automation ASC, rank_score ASC, created_at DESC, rowid DESC
         LIMIT ?
       `;
-      allParams = [ftsExpr, ...commonParams, limit * 4];
+      allParams = [ftsExpr, ...commonParams, limit];
     } else {
       sql = `
-        SELECT m.rowid, m.id, m.agent_slug, m.thread_id, m.role, m.content, m.created_at,
-               t.title AS thread_title, t.source AS thread_source
-        FROM (
-          SELECT rowid, id, agent_slug, thread_id, role, content, created_at
-          FROM messages
-          WHERE agent_slug = ?
-          ORDER BY rowid DESC
-          LIMIT ?
-        ) m
-        JOIN threads t ON t.id = m.thread_id
-        WHERE ${commonWhere.join(" AND ")}
-        ORDER BY CASE WHEN t.source = 'automation' THEN 1 ELSE 0 END ASC,
-                 m.created_at DESC,
-                 m.rowid DESC
+        WITH ranked AS (
+          SELECT m.rowid, m.id, m.agent_slug, m.thread_id, m.role, m.content, m.created_at,
+                 t.title AS thread_title, t.source AS thread_source,
+                 CASE WHEN t.source = 'automation' THEN 1 ELSE 0 END AS is_automation,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY m.thread_id
+                   ORDER BY m.created_at DESC, m.rowid DESC
+                 ) AS rn
+          FROM (
+            SELECT rowid, id, agent_slug, thread_id, role, content, created_at
+            FROM messages
+            WHERE agent_slug = ?
+            ORDER BY rowid DESC
+            LIMIT ?
+          ) m
+          JOIN threads t ON t.id = m.thread_id
+          WHERE ${commonWhere.join(" AND ")}
+        )
+        SELECT rowid, id, agent_slug, thread_id, role, content, created_at, thread_title, thread_source
+        FROM ranked
+        WHERE rn = 1
+        ORDER BY is_automation ASC, created_at DESC, rowid DESC
         LIMIT ?
       `;
-      allParams = [options.agentSlug, SHORT_SCAN_LIMIT, ...commonParams, limit * 4];
+      allParams = [options.agentSlug, SHORT_SCAN_LIMIT, ...commonParams, limit];
     }
 
     const rows = this.store.db.prepare(sql).all(...allParams) as SqlRow[];
 
-    const seenThreads = new Set<string>();
     const hits: ThreadSearchHit[] = [];
     for (const row of rows) {
       const msg: MessageRecord = toMessage(row);
-      if (seenThreads.has(msg.threadId)) {
-        continue;
-      }
-      seenThreads.add(msg.threadId);
       const { before, after } = this.store.listMessagesAroundRowid(msg.threadId, msg.rowid, 2);
       const context: SearchContextMessage[] = [...before, ...after].map((c) => ({
         id: c.id,
@@ -180,9 +196,6 @@ export class HistoryIndex {
         createdAt: msg.createdAt,
         context,
       });
-      if (hits.length >= limit) {
-        break;
-      }
     }
     return hits;
   }
