@@ -10,7 +10,7 @@ import type { AnvaPaths } from "../paths.ts";
 import type { AutomationEngine } from "../runtime/automation-engine.ts";
 import type { HistoryIndex } from "../runtime/history-index.ts";
 import type { ThreadManager } from "../runtime/thread-manager.ts";
-import type { AnvaStore } from "../store/db.ts";
+import type { AnvaStore, ThreadStatus } from "../store/db.ts";
 import { ANVA_VERSION } from "../version.ts";
 
 export interface ApiDeps {
@@ -106,6 +106,15 @@ const sendChannelSchema = z
   .refine((val) => Boolean(val.text?.trim() || val.filePath?.trim()), {
     message: "Provide non-empty text or filePath.",
   });
+
+const THREAD_STATUSES = new Set<ThreadStatus>([
+  "idle",
+  "running",
+  "completed",
+  "failed",
+  "aborted",
+  "interrupted",
+]);
 
 function requireChannels(deps: ApiDeps): ChannelBridge {
   if (!deps.channels) {
@@ -303,12 +312,18 @@ export function createApiApp(deps: ApiDeps): Hono {
   app.get("/v1/threads", (c) => {
     const agentSlug = c.req.query("agent")?.trim() || undefined;
     const parentThreadId = c.req.query("parent")?.trim() || undefined;
+    const statusRaw = c.req.query("status")?.trim() || undefined;
+    if (statusRaw && !THREAD_STATUSES.has(statusRaw as ThreadStatus)) {
+      throw new AnvaError("invalid_request", `Invalid thread status "${statusRaw}".`, 400);
+    }
+    const status = statusRaw as ThreadStatus | undefined;
     const limitRaw = c.req.query("limit");
     const limit = limitRaw ? Number(limitRaw) : undefined;
     const threads = deps.store
       .listThreads({
         agentSlug,
         parentThreadId,
+        status,
         limit: Number.isFinite(limit) ? limit : undefined,
       })
       .map((t) => ({

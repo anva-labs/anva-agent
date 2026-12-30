@@ -496,7 +496,7 @@ export async function findOtherRunningThreads(
   try {
     const res = await apiRequest<{
       readonly threads: Array<ThreadRecord & { readonly runtime?: ThreadRuntimeStatus }>;
-    }>(conn, "GET", "/v1/threads");
+    }>(conn, "GET", "/v1/threads?status=running&limit=200");
     return res.threads
       .filter((t) => {
         if (excludeThreadId && t.id === excludeThreadId) {

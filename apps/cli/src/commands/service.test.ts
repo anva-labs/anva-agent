@@ -100,8 +100,12 @@ describe("anva service templates and CLI validation", () => {
       rmSync(xdgConfig, { recursive: true, force: true });
     });
 
-    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
-      Promise.resolve(
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      requestedUrls.push(
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+      );
+      return Promise.resolve(
         Response.json({
           threads: [
             {
@@ -127,8 +131,8 @@ describe("anva service templates and CLI validation", () => {
             },
           ],
         }),
-      ),
-    );
+      );
+    });
 
     const env: NodeJS.ProcessEnv = {
       ANVA_HOME: home,
@@ -138,9 +142,10 @@ describe("anva service templates and CLI validation", () => {
       XDG_CONFIG_HOME: xdgConfig,
     };
 
-    // Helper excludes the originating thread and idle threads
+    // Helper excludes the originating thread and idle threads, and queries running status directly
     const others = await findOtherRunningThreads(env, "th_self");
     expect(others).toEqual([{ id: "th_other", agentSlug: "coder", title: "Downloading model" }]);
+    expect(requestedUrls[0]).toBe("http://anva-test.invalid/v1/threads?status=running&limit=200");
 
     // Restart refuses cleanly without writing restart-notice.json
     const refused = await runCli(["service", "restart", "--delay", "5"], env);
